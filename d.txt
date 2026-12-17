@@ -11,6 +11,7 @@ function Sec($t){ $Det.Add(''); $Det.Add("=== $t ===") }
 function Det($o){ if($o){ $Det.Add(($o | Out-String -Width 250).TrimEnd()) } }
 function Prob($n,$txt,$acao){ if($n -eq 'G'){ $Gr.Add("[GRAVE] $txt"); if($acao -and -not $FzG.Contains($acao)){$FzG.Add($acao)} } else { $At.Add("[ATENCAO] $txt"); if($acao -and -not $FzA.Contains($acao)){$FzA.Add($acao)} } }
 function Ev($h){ @(Get-WinEvent -FilterHashtable $h -ErrorAction SilentlyContinue) }
+function EvD($e,$nm){ try { $x=[xml]$e.ToXml(); "$(@($x.Event.EventData.Data | Where-Object {$_.GetAttribute('Name') -eq $nm})[0].InnerText)" } catch { '' } }
 $Cli=Read-Host 'Nome do cliente (ou Enter para pular)'
 Write-Host 'Verificando o PC, aguarde (1 a 3 minutos)...'
 
@@ -24,7 +25,19 @@ Det ([pscustomobject]@{Fabricante=$cs.Manufacturer;Modelo=$cs.Model;Processador=
 if($up -gt 7){ $a='Reiniciar o PC'; if($fs -eq 1){$a+=' (usar Reiniciar, nao Desligar: com a inicializacao rapida, Desligar nao limpa o Windows)'}; Prob 'A' "PC esta ha $up dias sem reiniciar" $a }
 if($ramGB -lt 4){ Prob 'A' "So $ramGB GB de memoria RAM" 'Aumentar a RAM (8 GB ou mais para Windows 10/11)' }
 if($usoRam -ge 90){ Prob 'A' "Memoria RAM em $usoRam% de uso agora" 'Ver nos detalhes (Inicializacao e desempenho) o programa que mais usa memoria' }
-if($os.Caption -match 'Windows 10'){ Prob 'A' 'Windows 10 nao recebe mais atualizacoes de seguranca (fim do suporte em 14/10/2025)' 'Avaliar atualizar para o Windows 11, se o PC for compativel' }
+$W10Fim=($os.Caption -match 'Windows 10' -and $os.Caption -notmatch 'LTS[CB]')
+$SemUpd=($W10Fim -and (Get-Date) -gt [datetime]::new(2026,10,14))
+$cpuN="$(@($cpu)[0].Name)"; $W11=''; $cpuG=''
+if($cpuN -match 'Core\(TM\) ?2|Core 2 |Pentium\(R\) (4|D|Dual)|Athlon\(tm\) (64|II)|Phenom|AMD (A[0-9]+|E[12]|FX)-|\bFX-'){ $W11='nao'; $cpuG='antigo' }
+elseif($cpuN -match 'Core\(TM\) Ultra|Core Ultra'){ $W11='sim' }
+elseif($cpuN -match 'Core\(TM\) i[3579]-(\d{3,5})'){ $m=$matches[1]
+ if($m.Length -eq 3){ $g=1 } elseif($m.Length -eq 5 -or $m.StartsWith('1')){ $g=[int]$m.Substring(0,2) } else { $g=[int]$m.Substring(0,1) }
+ $cpuG="Intel de $($g)a geracao"; if($g -lt 8){ $W11='nao' } else { $W11='sim' } }
+elseif($cpuN -match 'Ryzen \d( PRO)? (\d)\d{3}'){ $cpuG="Ryzen serie $($matches[2])000"; if([int]$matches[2] -lt 2){ $W11='nao' } else { $W11='sim' } }
+if($W10Fim){
+ if($W11 -eq 'nao'){ Prob 'A' "Windows 10 nao recebe mais atualizacoes de seguranca e o processador ($cpuG) NAO e compativel com o Windows 11" 'Nao da para ir ao Windows 11 sem trocar processador e placa-mae: manter navegador e antivirus atualizados e planejar a troca do PC com o cliente' }
+ elseif($W11 -eq 'sim'){ Prob 'A' "Windows 10 nao recebe mais atualizacoes de seguranca; o processador ($cpuG) e compativel com o Windows 11" 'Atualizar para o Windows 11 (conferir TPM 2.0 e Inicializacao Segura no app Verificacao de Integridade do PC)' }
+ else { Prob 'A' 'Windows 10 nao recebe mais atualizacoes de seguranca (fim do suporte em 14/10/2025)' "Conferir se o processador ($cpuN) esta na lista do Windows 11 (app Verificacao de Integridade do PC)" } }
 
 Sec 'MEMORIA RAM (PENTES)'
 $mem=@(Get-CimInstance Win32_PhysicalMemory)
@@ -93,10 +106,23 @@ if($Adm){
   if($r.TempC -ge 65){ Prob 'A' "Disco $($r.Disco) a $($r.TempC) C" 'Melhorar ventilacao do disco/SSD' } }
 } else { $SemAdm.Add('saude detalhada dos discos (desgaste, temperatura, erros)') }
 $de=@(Ev @{LogName='System';Id=7,11,51,55,98,129,153;StartTime=$Ini} | Where-Object {$_.ProviderName -match 'disk|Ntfs|stor|iaStor|nvme|ahci|sata'})
+$n98=@($de | Where-Object {$_.Id -eq 98 -and $_.ProviderName -match 'Ntfs' -and ($_.Message -match 'ntegro|is healthy|Nenhuma a..o|No action|No further' -or ($_.Level -ge 4 -and $_.Message -notmatch 'chkdsk|corromp|corrup|offline|spotfix|repar'))})
+$de=@($de | Where-Object { $n98 -notcontains $_ })
+Det "Volumes NTFS verificados e integros (evento 98 informativo, nao e erro): $($n98.Count)"
 Det "Eventos de erro de disco em $Dias dias: $($de.Count)"; Det ($de | Group-Object ProviderName,Id | Select-Object Name,Count | Format-Table -AutoSize)
 Det ($de | Select-Object -First 5 TimeCreated,ProviderName,Id,Message | Format-List)
-$deG=@($de | Where-Object {$_.Id -in 7,11,51,55,98}); $deA=@($de | Where-Object {$_.Id -in 129,153})
-if($deG.Count){ Prob 'G' "Disco com erros (setor ruim, controladora ou sistema de arquivos) $($deG.Count) vez(es)" 'Fazer backup; conferir no CrystalDiskInfo; trocar cabo SATA; se for NTFS (55/98) agendar chkdsk C: /f com o cliente ciente' }
+$deA=@($de | Where-Object {$_.Id -in 129,153})
+$dk=@($de | Where-Object {$_.Id -in 7,11 -and $_.ProviderName -notmatch 'Ntfs'})
+$d51=@($de | Where-Object {$_.Id -eq 51 -and $_.ProviderName -notmatch 'Ntfs'})
+$ntB=@($de | Where-Object {$_.ProviderName -match 'Ntfs' -and $_.Id -in 55,98})
+function VolL($m){ if("$m" -match '\b([A-Z]):'){ $matches[1]+':' } else { $env:SystemDrive } }
+$ntPend=@($ntB | Where-Object { $e=$_; $l=VolL $e.Message; -not @($n98 | Where-Object {$_.TimeCreated -gt $e.TimeCreated -and $_.Message -match ('Volume '+[regex]::Escape($l)+' ')}).Count })
+if($ntB.Count -gt $ntPend.Count){ Det "Erro NTFS que o Windows ja corrigiu (volume marcado como integro depois): $($ntB.Count-$ntPend.Count)" }
+if($dk.Count){ Prob 'G' "Disco com setor ruim ou erro de controladora $($dk.Count) vez(es)" 'Fazer backup; conferir no CrystalDiskInfo; trocar cabo SATA; se piorar, trocar o disco' }
+if($ntPend.Count){ Prob 'G' "Erro no sistema de arquivos (NTFS) $($ntPend.Count) vez(es), sem correcao depois" 'Fazer backup e agendar chkdsk C: /f com o cliente ciente (reparo 2)' }
+if($d51.Count){ $dv=@($d51 | ForEach-Object {"$($_.Properties[0].Value)"} | Group-Object | ForEach-Object {"$($_.Name) ($($_.Count)x)"}) -join ', '
+ Det "Erro de paginacao no disco (evento 51): $dv"
+ if($d51.Count -ge 3){ Prob 'A' "Disco avisou erro de leitura de paginacao $($d51.Count) vez(es) ($dv)" 'Ver qual disco e (Harddisk0 costuma ser o do Windows): se for o do Windows, trocar cabo SATA e conferir no CrystalDiskInfo; se for pendrive, HD externo ou disco virtual, pode ignorar' } }
 if($deA.Count -ge 3){ Prob 'A' "Disco demorou a responder ou foi reiniciado $($deA.Count) vez(es)" 'Conferir cabo/porta SATA, atualizar firmware do SSD e driver da controladora' }
 $vol=@(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3')
 Det ($vol | Select-Object DeviceID,VolumeName,FileSystem,@{n='TotalGB';e={[math]::Round($_.Size/1GB,1)}},@{n='LivreGB';e={[math]::Round($_.FreeSpace/1GB,1)}},@{n='Livre%';e={if($_.Size){[math]::Round($_.FreeSpace/$_.Size*100)}}} | Format-Table -AutoSize)
@@ -123,21 +149,29 @@ $tops=@($ap | ForEach-Object {$_.Properties[0].Value} | Group-Object | Sort-Obje
 $toph=@($ah | ForEach-Object {$_.Properties[0].Value} | Group-Object | Sort-Object Count -Descending | Select-Object -First 8 Name,Count)
 Det "Fecharam com erro: $($ap.Count)"; Det ($tops | Format-Table -AutoSize)
 Det "Pararam de responder: $($ah.Count)"; Det ($toph | Format-Table -AutoSize)
-foreach($t in $tops){ if($t.Count -ge 5){ Prob 'A' "Programa $($t.Name) fechou com erro $($t.Count) vezes" 'Atualizar ou reinstalar os programas que mais travam' } }
+foreach($t in $tops){ if($t.Count -ge 5){
+ if($t.Name -match '^(splwow64|spoolsv|PrintIsolationHost)\.exe$'){ Prob 'A' "Programa $($t.Name) fechou com erro $($t.Count) vezes (driver de impressora)" 'Driver de impressora com defeito (splwow64 = driver de 32 bits): reinstalar o driver da impressora pelo site do fabricante e remover impressoras que nao usa' }
+ else { Prob 'A' "Programa $($t.Name) fechou com erro $($t.Count) vezes" 'Atualizar ou reinstalar os programas que mais travam' } } }
 $rx=Ev @{LogName='System';ProviderName='Microsoft-Windows-Resource-Exhaustion-Detector';Id=2004;StartTime=$Ini}
 if($rx.Count){ Det "Aviso de falta de memoria (2004): $($rx.Count)"; Prob 'A' "Windows avisou falta de memoria $($rx.Count) vez(es)" 'Ver o programa que mais usa memoria; avaliar mais RAM' }
 $sc=Ev @{LogName='System';ProviderName='Service Control Manager';Id=7000,7001,7009,7011,7022,7023,7024,7031,7034;StartTime=$Ini}
-$tops2=@($sc | ForEach-Object {$_.Properties[0].Value} | Group-Object | Sort-Object Count -Descending | Select-Object -First 8 Name,Count)
+$tops2=@($sc | ForEach-Object { @($_.Properties | ForEach-Object {"$($_.Value)"} | Where-Object {$_ -and $_ -notmatch '^\d+$'})[0] } | Where-Object {$_} | Group-Object | Sort-Object Count -Descending | Select-Object -First 8 Name,Count)
 Det "Servicos que falharam: $($sc.Count)"; Det ($tops2 | Format-Table -AutoSize)
 foreach($t in $tops2){ if($t.Count -ge 10){ Prob 'A' "Servico $($t.Name) falhou $($t.Count) vezes" 'Ver o servico que mais falha e o programa dono dele (atualizar ou remover)' } }
 
 Sec 'ATUALIZACOES E INTEGRIDADE DO WINDOWS'
 $hf=@(Get-HotFix | Where-Object InstalledOn | Sort-Object InstalledOn -Descending)
 Det ($hf | Select-Object -First 5 HotFixID,Description,InstalledOn | Format-Table -AutoSize)
-if($hf.Count -and $hf[0].InstalledOn -lt (Get-Date).AddDays(-60)){ Prob 'A' "Ultima atualizacao instalada em $($hf[0].InstalledOn.ToString('dd/MM/yyyy'))" 'Rodar o Windows Update' }
-$wu=Ev @{LogName='System';ProviderName='Microsoft-Windows-WindowsUpdateClient';Id=20;StartTime=$Ini}
-if($wu.Count){ Det "Falhas do Windows Update: $($wu.Count)"; Det ($wu | Select-Object -First 3 TimeCreated,Message | Format-List) }
-if($wu.Count -ge 3){ Prob 'A' "Windows Update falhou $($wu.Count) vezes" 'Liberar espaco e rodar como administrador: DISM /Online /Cleanup-Image /RestoreHealth e depois sfc /scannow' }
+if($SemUpd){ Det 'Windows 10 fora do suporte: nao chegam atualizacoes novas desde 14/10/2026 (so com ESU empresarial pago).' }
+elseif($hf.Count -and $hf[0].InstalledOn -lt (Get-Date).AddDays(-60)){ Prob 'A' "Ultima atualizacao instalada em $($hf[0].InstalledOn.ToString('dd/MM/yyyy'))" 'Rodar o Windows Update (reparo 5)' }
+$wuT=Ev @{LogName='System';ProviderName='Microsoft-Windows-WindowsUpdateClient';Id=20;StartTime=$Ini}
+$wuS=@($wuT | Where-Object { (EvD $_ 'serviceGuid') -match '855E8A7C' -or (EvD $_ 'updateTitle') -match '^[0-9A-Z]{12}-' -or $_.Message -match '\b[0-9A-Z]{12}-[A-Za-z]' })
+$wu=@($wuT | Where-Object { $wuS -notcontains $_ })
+Det "Falhas do Windows Update (atualizacoes do Windows): $($wu.Count)"
+if($wu.Count){ Det ($wu | Select-Object -First 3 TimeCreated,Message | Format-List) }
+if($wuS.Count){ $an=@($wuS | ForEach-Object { if($_.Message -match '\b[0-9A-Z]{12}-([A-Za-z0-9._]+[A-Za-z0-9])'){ $matches[1] } else { '?' } } | Group-Object | ForEach-Object {"$($_.Name) ($($_.Count)x)"}) -join ', '
+ Det "Apps da Microsoft Store que nao atualizaram (normal quando o app esta aberto, erro 0x80073D02; nao e defeito do Windows): $($wuS.Count) - $an" }
+if($wu.Count -ge 3){ Prob 'A' "Windows Update falhou $($wu.Count) vezes" 'Rodar o Windows Update de novo (reparo 5); se continuar falhando, limpar o cache (reparo 3) e ver o codigo do erro nos detalhes' }
 if((Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')){ Det 'Reinicio pendente: sim'; Prob 'A' 'Tem atualizacao esperando reinicio' 'Reiniciar o PC para terminar as atualizacoes' }
 if($Adm){
  $ih=(Repair-WindowsImage -Online -CheckHealth).ImageHealthState
@@ -153,9 +187,22 @@ foreach($a in $av){ $h='{0:x6}' -f [int]$a.productState; Det "$($a.displayName):
 $avOn=@($av | Where-Object { ('{0:x6}' -f [int]$_.productState).Substring(2,2) -in '10','11' })
 if($av.Count -and -not $avOn.Count){ Prob 'G' 'Nenhum antivirus ligado' 'Ligar o Windows Defender ou o antivirus instalado' }
 foreach($a in $avOn){ if(('{0:x6}' -f [int]$a.productState).Substring(4,2) -ne '00'){ Prob 'A' "Antivirus $($a.displayName) desatualizado" 'Atualizar o antivirus' } }
-Det (Get-MpComputerStatus | Select-Object AMServiceEnabled,AntivirusEnabled,RealTimeProtectionEnabled,AntivirusSignatureLastUpdated,QuickScanEndTime | Format-List)
-$am=Ev @{LogName='Microsoft-Windows-Windows Defender/Operational';Id=1116,1117;StartTime=$Ini}
-if($am.Count){ Det ($am | Select-Object -First 5 TimeCreated,Id,Message | Format-List); Prob 'A' "Windows Defender achou ameaca $($am.Count) vez(es) em $Dias dias" 'Ver em Seguranca do Windows > Historico de protecao e fazer verificacao completa' }
+$mps=Get-MpComputerStatus
+Det ($mps | Select-Object AMServiceEnabled,AntivirusEnabled,RealTimeProtectionEnabled,AntivirusSignatureLastUpdated,QuickScanEndTime,FullScanEndTime | Format-List)
+$am=Ev @{LogName='Microsoft-Windows-Windows Defender/Operational';Id=1116,1117,1118,1119;StartTime=$Ini}
+function AmId($e){ $v=EvD $e 'Threat ID'; if(-not $v -and $e.Message -match 'ID: *(\d+)'){ $v=$matches[1] }; $v }
+function AmPath($e){ $v=EvD $e 'Path'; if(-not $v -and $e.Message -match '(Caminho|Path): *(.+)'){ $v=$matches[2] }; ("$v".Trim() -replace '^(file|containerfile):_','') }
+$amD=@($am | Where-Object Id -eq 1116); $amF=@($am | Where-Object {$_.Id -in 1118,1119})
+$amOk=@($am | Where-Object { $_.Id -eq 1117 -and ((EvD $_ 'Action Name')+' '+$_.Message) -match 'Quarentena|Quarantine|Remov|Limpa|Clean|Bloque|Block' })
+$amPend=@($amD | Where-Object { $e=$_; $tid=AmId $e; -not @($amOk | Where-Object {$_.TimeCreated -ge $e.TimeCreated -and (AmId $_) -eq $tid}).Count })
+$amUlt=$null; if($amD.Count){ $amUlt=($amD | Sort-Object TimeCreated -Descending)[0].TimeCreated }
+$scan=@($mps.QuickScanEndTime,$mps.FullScanEndTime | Where-Object {$_} | Sort-Object -Descending)
+$amScan=($amUlt -and $scan.Count -and $scan[0] -gt $amUlt)
+$amArq=@(@($amD)+@($amOk) | ForEach-Object { Split-Path (AmPath $_) -Leaf } | Where-Object {$_} | Select-Object -Unique)
+if($am.Count){ Det "Defender: detectou $($amD.Count), colocou em quarentena/removeu $($amOk.Count), falhou $($amF.Count), sem tratamento $($amPend.Count)"; Det ($am | Select-Object -First 5 TimeCreated,Id,Message | Format-List) }
+if($amF.Count -or $amPend.Count){ Prob 'G' "Windows Defender achou ameaca e nao conseguiu tratar $([math]::Max($amF.Count,$amPend.Count)) vez(es)" 'Fazer verificacao completa ou offline em Seguranca do Windows > Protecao contra virus' }
+elseif($amD.Count -and -not $amScan){ Prob 'A' "Windows Defender colocou em quarentena: $(($amArq | Select-Object -First 3) -join ', ') e nao houve verificacao depois" 'Fazer uma verificacao (reparo 10)' }
+elseif($amD.Count){ Prob 'A' "Windows Defender ja colocou em quarentena: $(($amArq | Select-Object -First 3) -join ', ')" 'Nada a fazer no Defender (ja tratou e houve verificacao depois); avisar o cliente para nao restaurar e apagar a pasta de origem se nao usar (ativador, reset e programa pirata costumam trazer virus)' }
 
 $bat=@(Get-CimInstance Win32_Battery)
 if($bat.Count){ Sec 'BATERIA'
@@ -214,33 +261,29 @@ function Sugere($n,$m){ $n="$n"; if(-not $Sug.Contains($n)){ $Sug[$n]=$m } }
 $DiscoRuim=[bool](@($pd | Where-Object {"$($_.HealthStatus)" -and "$($_.HealthStatus)" -notmatch '^(Healthy|0)$'}).Count -or @($dd | Where-Object {$_.Status -and $_.Status -ne 'OK'}).Count -or @($rc | Where-Object {($_.ErrosLeitura -gt 0) -or ($_.ErrosEscrita -gt 0)}).Count)
 if("$ih" -and "$ih" -notmatch 'Healthy'){ Sugere 1 "Windows marcado como corrompido ($ih)" }
 elseif($cbs.Count){ Sugere 1 'O ultimo SFC deixou arquivos sem reparar' }
-elseif($wu.Count -ge 3){ Sugere 1 "Windows Update falhou $($wu.Count) vezes" }
 elseif(@($cod | Where-Object {$_ -in '0x0000003b','0x000000ef','0x00000139'}).Count){ Sugere 1 'Tela azul ligada a arquivo do sistema ou driver' }
-$ntfs=@($de | Where-Object {$_.Id -in 55,98})
-if($ntfs.Count -and -not $DiscoRuim){ Sugere 2 "Erro no sistema de arquivos (NTFS) $($ntfs.Count) vez(es)" }
+if($ntPend.Count -and -not $DiscoRuim){ Sugere 2 "Erro no sistema de arquivos (NTFS) $($ntPend.Count) vez(es), sem correcao depois" }
 $sysv=@($vol | Where-Object {$_.DeviceID -eq $env:SystemDrive -and $_.Size -gt 0})
 if($sysv.Count){ $gbL=[math]::Round($sysv[0].FreeSpace/1GB,1); if($gbL -lt 15 -or ($sysv[0].FreeSpace/$sysv[0].Size*100) -lt 10){ Sugere 3 "So $gbL GB livres no $env:SystemDrive" } }
-if($wu.Count -ge 3){ Sugere 3 'Windows Update falhando (limpar o cache de download ajuda)' }
+if($wu.Count -ge 3){ Sugere 3 "Windows Update falhou $($wu.Count) vezes (limpar o cache de download ajuda)" }
 if($na.Count -and -not $dn){ if($pg){ Sugere 4 'Internet responde mas o DNS falhou' } else { Sugere 4 'PC sem internet no teste, com a placa de rede ligada' } }
-if($hf.Count -and $hf[0].InstalledOn -lt (Get-Date).AddDays(-60)){ Sugere 5 "Ultima atualizacao instalada em $($hf[0].InstalledOn.ToString('dd/MM/yyyy'))" }
+if(-not $SemUpd -and $hf.Count -and $hf[0].InstalledOn -lt (Get-Date).AddDays(-60)){ Sugere 5 "Ultima atualizacao instalada em $($hf[0].InstalledOn.ToString('dd/MM/yyyy'))" }
 elseif($wu.Count -ge 3){ Sugere 5 "Windows Update falhou $($wu.Count) vezes" }
 $pnE=@($pn | Where-Object {[int]$_.ConfigManagerErrorCode -ne 22})
 if(@($gpu | Where-Object {$_.Name -match 'Basic Display|Basic Render|B.sico da Microsoft|Microsoft Basic'}).Count){ Sugere 6 'Video sem driver do fabricante' }
 elseif($pnE.Count){ Sugere 6 "$($pnE.Count) dispositivo(s) com erro ou sem driver" }
-$topc=@($tops | Where-Object {$_.Count -ge 5})
-if($topc.Count){ Sugere 7 "Programa $($topc[0].Name) fechou com erro $($topc[0].Count) vezes" }
 if($cc -eq 0){ Sugere 8 'Windows nao grava arquivo de tela azul' }
 $codMem=@($cod | Where-Object {$_ -in '0x0000001a','0x00000050','0x0000012b','0x00000019','0x0000000a'})
 if(-not $md.Count -and ($cod.Count -or $whF.Count)){ Sugere 9 'Teve tela azul ou erro de hardware e a memoria nunca foi testada' }
 elseif($codMem.Count -and $md.Count -and $md[0].TimeCreated -lt (Get-Date).AddDays(-30)){ Sugere 9 'Tela azul ligada a memoria e o ultimo teste tem mais de 30 dias' }
-$mps=Get-MpComputerStatus
-if($am.Count){ Sugere 10 "Defender achou ameaca $($am.Count) vez(es) em $Dias dias" }
+if($amF.Count -or $amPend.Count){ Sugere 10 'Defender achou ameaca que nao conseguiu tratar' }
+elseif($amD.Count -and -not $amScan){ Sugere 10 'Ameaca em quarentena e nenhuma verificacao depois' }
 elseif($mps -and $mps.AntivirusEnabled -and $mps.AntivirusSignatureLastUpdated -and $mps.AntivirusSignatureLastUpdated -lt (Get-Date).AddDays(-7)){ Sugere 10 'Assinaturas do Defender com mais de 7 dias' }
 $RebPend=(Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
 if($RebPend){ Sugere 12 'Tem atualizacao esperando reinicio' } elseif($up -gt 7){ Sugere 12 "PC ha $up dias sem reiniciar" }
 
 $R=[Collections.Generic.List[string]]::new()
-$R.Add('RESOLVE - DIAGNOSTICO DO PC')
+$R.Add('RESOLVE - DIAGNOSTICO DO PC (versao 5, 17/12/2026)')
 $R.Add("Data: $(Get-Date -Format 'dd/MM/yyyy HH:mm')  |  PC: $env:COMPUTERNAME  |  Aberto como administrador: $(if($Adm){'sim'}else{'nao'})")
 $R.Add(''); $R.Add('1) O QUE FOI VERIFICADO')
 foreach($v in @('PC, Windows e memoria RAM','Video: driver, monitores e travamentos do driver',"Telas azuis e desligamentos sozinhos (ultimos $Dias dias)",'Erros de hardware (WHEA) e processador limitado por calor','Discos: saude, erros e espaco livre','Resultado do teste de memoria do Windows','Gerenciador de dispositivos','Programas que travam, servicos e falta de memoria','Atualizacoes, reinicio pendente e integridade do Windows','Antivirus','Bateria (notebook) e temperatura','Inicializacao e programas pesados','Rede: placa, Wi-Fi, internet e DNS')){ $R.Add(" - $v") }
