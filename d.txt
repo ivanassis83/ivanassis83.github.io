@@ -1,0 +1,236 @@
+& {
+$ErrorActionPreference='SilentlyContinue'
+$Desk=[Environment]::GetFolderPath('Desktop'); if(-not $Desk){$Desk=$env:USERPROFILE}
+$Out=Join-Path $Desk 'diagnostico-pc.txt'
+$Dias=30; $Ini=(Get-Date).AddDays(-$Dias)
+$Adm=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$Gr=[Collections.Generic.List[string]]::new(); $At=[Collections.Generic.List[string]]::new()
+$FzG=[Collections.Generic.List[string]]::new(); $FzA=[Collections.Generic.List[string]]::new()
+$Det=[Collections.Generic.List[string]]::new(); $SemAdm=[Collections.Generic.List[string]]::new()
+function Sec($t){ $Det.Add(''); $Det.Add("=== $t ===") }
+function Det($o){ if($o){ $Det.Add(($o | Out-String -Width 250).TrimEnd()) } }
+function Prob($n,$txt,$acao){ if($n -eq 'G'){ $Gr.Add("[GRAVE] $txt"); if($acao -and -not $FzG.Contains($acao)){$FzG.Add($acao)} } else { $At.Add("[ATENCAO] $txt"); if($acao -and -not $FzA.Contains($acao)){$FzA.Add($acao)} } }
+function Ev($h){ @(Get-WinEvent -FilterHashtable $h -ErrorAction SilentlyContinue) }
+$Cli=Read-Host 'Nome do cliente (ou Enter para pular)'
+Write-Host 'Verificando o PC, aguarde (1 a 3 minutos)...'
+
+Sec 'PC E WINDOWS'
+$cs=Get-CimInstance Win32_ComputerSystem; $os=Get-CimInstance Win32_OperatingSystem; $bios=Get-CimInstance Win32_BIOS; $cpu=@(Get-CimInstance Win32_Processor)
+$ramGB=[math]::Round($cs.TotalPhysicalMemory/1GB,1)
+$usoRam=[math]::Round(100-($os.FreePhysicalMemory/$os.TotalVisibleMemorySize*100))
+$up=[math]::Round(((Get-Date)-$os.LastBootUpTime).TotalDays,1)
+$fs=(Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power').HiberbootEnabled
+Det ([pscustomobject]@{Fabricante=$cs.Manufacturer;Modelo=$cs.Model;Processador=($cpu.Name -join ' / ');RAM_GB=$ramGB;RAM_em_uso="$usoRam%";Windows="$($os.Caption) $($os.Version)";Instalado_em=$os.InstallDate;Ligado_desde=$os.LastBootUpTime;Dias_sem_reiniciar=$up;Inicializacao_rapida=($fs -eq 1);BIOS="$($bios.SMBIOSBIOSVersion) ($($bios.ReleaseDate))";Administrador=$Adm} | Format-List)
+if($up -gt 7){ $a='Reiniciar o PC'; if($fs -eq 1){$a+=' (usar Reiniciar, nao Desligar: com a inicializacao rapida, Desligar nao limpa o Windows)'}; Prob 'A' "PC esta ha $up dias sem reiniciar" $a }
+if($ramGB -lt 4){ Prob 'A' "So $ramGB GB de memoria RAM" 'Aumentar a RAM (8 GB ou mais para Windows 10/11)' }
+if($usoRam -ge 90){ Prob 'A' "Memoria RAM em $usoRam% de uso agora" 'Ver nos detalhes (Inicializacao e desempenho) o programa que mais usa memoria' }
+if($os.Caption -match 'Windows 10'){ Prob 'A' 'Windows 10 nao recebe mais atualizacoes de seguranca (fim do suporte em 14/10/2025)' 'Avaliar atualizar para o Windows 11, se o PC for compativel' }
+
+Sec 'MEMORIA RAM (PENTES)'
+$mem=@(Get-CimInstance Win32_PhysicalMemory)
+Det ($mem | Select-Object DeviceLocator,@{n='GB';e={[math]::Round($_.Capacity/1GB)}},Speed,ConfiguredClockSpeed,Manufacturer,PartNumber | Format-Table -AutoSize)
+if(@($mem.Speed | Select-Object -Unique).Count -gt 1){ Prob 'A' 'Pentes de RAM com velocidades diferentes' 'Se tiver tela azul ou travamento, testar com um pente de cada vez' }
+
+Sec 'PLACAS DE VIDEO E MONITORES'
+$gpu=@(Get-CimInstance Win32_VideoController)
+Det ($gpu | Select-Object Name,DriverVersion,DriverDate,Status,ConfigManagerErrorCode,@{n='Resolucao';e={"$($_.CurrentHorizontalResolution)x$($_.CurrentVerticalResolution)"}} | Format-List)
+foreach($g in $gpu){
+ if($g.Name -match 'Basic Display|Basic Render|B.sico da Microsoft|Microsoft Basic'){ Prob 'G' "Video sem driver do fabricante ($($g.Name))" 'Instalar o driver de video do fabricante (AMD, NVIDIA, Intel ou site do fabricante do PC)' }
+ elseif($g.DriverDate -and $g.DriverDate -lt (Get-Date).AddYears(-3)){ Prob 'A' "Driver de video antigo: $($g.Name), de $($g.DriverDate.ToString('dd/MM/yyyy'))" 'Atualizar o driver de video pelo site do fabricante' }
+}
+Det 'Monitores:'
+Det (Get-CimInstance -Namespace root\wmi WmiMonitorID | ForEach-Object { ' - ' + (($_.UserFriendlyName | Where-Object {$_ -ne 0} | ForEach-Object {[char]$_}) -join '') })
+$tdr=Ev @{LogName='System';Id=4101;StartTime=$Ini}
+$gpuEv=@(); foreach($p in 'nvlddmkm','amdkmdag','amdkmdap','igfx','igfxn','igfxnd'){ $gpuEv+=Ev @{LogName='System';ProviderName=$p;Level=1,2,3;StartTime=$Ini} }
+Det "Driver de video parou e voltou (evento 4101): $($tdr.Count) vez(es) em $Dias dias. Erros do driver (NVIDIA/AMD/Intel): $($gpuEv.Count)"
+Det (@($tdr)+@($gpuEv) | Sort-Object TimeCreated -Descending | Select-Object -First 8 TimeCreated,ProviderName,Id,Message | Format-List)
+if($tdr.Count -ge 3 -or $gpuEv.Count -ge 5){ $n='G' } else { $n='A' }
+if($tdr.Count -ge 1 -or $gpuEv.Count -ge 3){ Prob $n "Driver de video travou $($tdr.Count) vez(es) e teve $($gpuEv.Count) erro(s) em $Dias dias" 'Reinstalar o driver de video limpo (desinstalar no Modo de Seguranca e instalar o do fabricante); conferir temperatura, cabo e monitor' }
+
+Sec "TELAS AZUIS E DESLIGAMENTOS INESPERADOS ($Dias dias)"
+$Mapa=@{'0x00000116'='video (driver ou placa)';'0x00000117'='video (driver ou placa)';'0x00000141'='video (driver ou placa)';'0x00000124'='hardware (temperatura, fonte, overclock, processador ou RAM)';'0x00000101'='processador (temperatura, overclock ou BIOS)';'0x0000001a'='memoria RAM';'0x00000050'='memoria RAM ou driver';'0x00000019'='memoria RAM ou driver';'0x0000012b'='memoria RAM';'0x0000000a'='driver ou memoria RAM';'0x000000d1'='driver (rede, USB, som)';'0x0000003b'='driver ou arquivo do sistema';'0x0000007e'='driver';'0x000000c2'='driver';'0x0000009f'='driver de energia (suspender/hibernar)';'0x00000133'='driver ou firmware do SSD';'0x00000139'='driver ou sistema';'0x0000007a'='disco (setor ruim ou cabo)';'0x00000154'='disco ou SSD';'0x000000f4'='disco ou cabo SATA';'0x000000ef'='sistema corrompido ou disco';'0x0000007b'='disco/controladora (modo SATA AHCI/RAID)'}
+$bc=Ev @{LogName='System';ProviderName='Microsoft-Windows-WER-SystemErrorReporting';Id=1001;StartTime=$Ini}
+$kp=Ev @{LogName='System';ProviderName='Microsoft-Windows-Kernel-Power';Id=41;StartTime=$Ini}
+$ue=Ev @{LogName='System';Id=6008;StartTime=$Ini}
+$cod=@(); foreach($e in $bc){ if($e.Message -match '0x[0-9a-fA-F]{8}'){ $cod+=$matches[0].ToLower() } }
+if(-not $cod.Count){ foreach($e in $kp){ $c=[int64]$e.Properties[0].Value; if($c -ne 0){ $cod+=('0x{0:x8}' -f $c) } } }
+$kp0=@($kp | Where-Object { [int64]$_.Properties[0].Value -eq 0 })
+Det "Telas azuis: $($cod.Count). Desligou sem tela azul (Kernel-Power 41): $($kp0.Count). Desligamento inesperado (6008): $($ue.Count)"
+foreach($g in ($cod | Group-Object | Sort-Object Count -Descending)){ $s=$Mapa[$g.Name]; if(-not $s){$s='ver o codigo no WhoCrashed ou BlueScreenView'}; Prob 'G' "Tela azul $($g.Name) $($g.Count) vez(es), causa provavel: $s" 'Abrir C:\Windows\Minidump no WhoCrashed ou BlueScreenView para ver o driver culpado' }
+if($kp0.Count){ Prob 'G' "Desligou ou reiniciou sozinho $($kp0.Count) vez(es) sem tela azul (ou travou e foi desligado no botao)" 'Conferir fonte, tomada, estabilizador/nobreak e temperatura (poeira, cooler, pasta termica)' }
+Det (@($bc)+@($kp)+@($ue) | Sort-Object TimeCreated -Descending | Select-Object -First 10 TimeCreated,Id,Message | Format-List)
+$dmp=@(Get-ChildItem "$env:SystemRoot\Minidump\*.dmp" | Sort-Object LastWriteTime -Descending)
+if($dmp.Count){ Det 'Arquivos de tela azul (Minidump):'; Det ($dmp | Select-Object -First 10 Name,LastWriteTime,Length | Format-Table -AutoSize) } elseif(-not $Adm){ $SemAdm.Add('lista de arquivos Minidump') }
+$cc=(Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl').CrashDumpEnabled
+if($cc -eq 0){ Prob 'A' 'Windows nao grava arquivo de tela azul (dump desativado)' 'Ativar "Despejo de memoria pequeno" em Sistema > Configuracoes avancadas > Inicializacao e Recuperacao' }
+$lk=@(Ev @{LogName='Application';ProviderName='Windows Error Reporting';StartTime=$Ini} | Where-Object {$_.Message -match 'LiveKernelEvent|BlueScreen'})
+if($lk.Count){ Det "Travamentos de hardware registrados pelo Windows (LiveKernelEvent/BlueScreen): $($lk.Count)"; Det ($lk | Select-Object -First 5 TimeCreated,Message | Format-List) }
+
+Sec "ERROS DE HARDWARE WHEA ($Dias dias)"
+$wh=Ev @{LogName='System';ProviderName='Microsoft-Windows-WHEA-Logger';StartTime=$Ini}
+Det "Total: $($wh.Count)"; Det ($wh | Group-Object Id | Select-Object @{n='Evento';e={$_.Name}},Count | Format-Table -AutoSize)
+Det ($wh | Select-Object -First 5 TimeCreated,Id,Message | Format-List)
+$whF=@($wh | Where-Object {$_.Id -in 1,18,20,46}); $whC=@($wh | Where-Object {$_.Id -in 17,19,47})
+if($whF.Count){ Prob 'G' "Erro FATAL de hardware (WHEA) $($whF.Count) vez(es)" 'Hardware: tirar overclock/XMP, conferir temperatura e fonte, atualizar BIOS, testar RAM; se continuar, processador ou placa-mae' }
+if($whC.Count -ge 5){ Prob 'A' "Erros de hardware corrigidos (WHEA) $($whC.Count) vez(es)" 'Ver nos detalhes se o WHEA aponta PCI Express (placa de video/SSD), memoria ou processador; atualizar BIOS e chipset' }
+$th=Ev @{LogName='System';ProviderName='Microsoft-Windows-Kernel-Processor-Power';Id=37;StartTime=$Ini}
+if($th.Count){ Det "Processador limitado pelo firmware (evento 37): $($th.Count)"; Prob 'A' "Processador teve a velocidade limitada $($th.Count) vez(es) (calor ou energia)" 'Limpar poeira, trocar pasta termica, conferir cooler e carregador/fonte' }
+
+Sec 'DISCOS'
+$pd=@(Get-PhysicalDisk)
+if($pd.Count){ Det ($pd | Select-Object DeviceId,FriendlyName,MediaType,BusType,@{n='GB';e={[math]::Round($_.Size/1GB)}},HealthStatus,OperationalStatus | Format-Table -AutoSize) }
+foreach($d in $pd){ if("$($d.HealthStatus)" -and "$($d.HealthStatus)" -notmatch '^(Healthy|0)$'){ Prob 'G' "Disco $($d.FriendlyName) com saude: $($d.HealthStatus)" 'Fazer backup ja e trocar o disco' } }
+$dd=@(Get-CimInstance Win32_DiskDrive)
+Det ($dd | Select-Object Model,InterfaceType,@{n='GB';e={[math]::Round($_.Size/1GB)}},Status | Format-Table -AutoSize)
+foreach($d in $dd){ if($d.Status -and $d.Status -ne 'OK'){ Prob 'G' "Disco $($d.Model) com status $($d.Status) (SMART)" 'Fazer backup ja e trocar o disco' } }
+$tipos=@($pd | ForEach-Object {"$($_.MediaType)"})
+if(($tipos -match '^(HDD|3)$') -and -not ($tipos -match '^(SSD|4)$')){ Prob 'A' 'Windows esta em HD mecanico (nao tem SSD)' 'Trocar por SSD: e a maior melhora de velocidade' }
+if($Adm){
+ $rc=foreach($d in $pd){ $r=$d | Get-StorageReliabilityCounter; if($r){ [pscustomobject]@{Disco=$d.FriendlyName;TempC=$r.Temperature;TempMaxC=$r.TemperatureMax;Desgaste=$r.Wear;HorasLigado=$r.PowerOnHours;ErrosLeitura=$r.ReadErrorsUncorrected;ErrosEscrita=$r.WriteErrorsUncorrected} } }
+ Det 'Saude detalhada (desgaste em %, erros nao corrigidos):'; Det ($rc | Format-Table -AutoSize)
+ foreach($r in $rc){ if($r.Desgaste -ge 90){ Prob 'G' "SSD $($r.Disco) com $($r.Desgaste)% de desgaste" 'Fazer backup e trocar o SSD' } elseif($r.Desgaste -ge 70){ Prob 'A' "SSD $($r.Disco) com $($r.Desgaste)% de desgaste" 'Planejar a troca do SSD' }
+  if(($r.ErrosLeitura -gt 0) -or ($r.ErrosEscrita -gt 0)){ Prob 'G' "Disco $($r.Disco) com erros de leitura/escrita nao corrigidos" 'Fazer backup ja e trocar o disco' }
+  if($r.TempC -ge 65){ Prob 'A' "Disco $($r.Disco) a $($r.TempC) C" 'Melhorar ventilacao do disco/SSD' } }
+} else { $SemAdm.Add('saude detalhada dos discos (desgaste, temperatura, erros)') }
+$de=@(Ev @{LogName='System';Id=7,11,51,55,98,129,153;StartTime=$Ini} | Where-Object {$_.ProviderName -match 'disk|Ntfs|stor|iaStor|nvme|ahci|sata'})
+Det "Eventos de erro de disco em $Dias dias: $($de.Count)"; Det ($de | Group-Object ProviderName,Id | Select-Object Name,Count | Format-Table -AutoSize)
+Det ($de | Select-Object -First 5 TimeCreated,ProviderName,Id,Message | Format-List)
+$deG=@($de | Where-Object {$_.Id -in 7,11,51,55,98}); $deA=@($de | Where-Object {$_.Id -in 129,153})
+if($deG.Count){ Prob 'G' "Disco com erros (setor ruim, controladora ou sistema de arquivos) $($deG.Count) vez(es)" 'Fazer backup; conferir no CrystalDiskInfo; trocar cabo SATA; se for NTFS (55/98) agendar chkdsk C: /f com o cliente ciente' }
+if($deA.Count -ge 3){ Prob 'A' "Disco demorou a responder ou foi reiniciado $($deA.Count) vez(es)" 'Conferir cabo/porta SATA, atualizar firmware do SSD e driver da controladora' }
+$vol=@(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3')
+Det ($vol | Select-Object DeviceID,VolumeName,FileSystem,@{n='TotalGB';e={[math]::Round($_.Size/1GB,1)}},@{n='LivreGB';e={[math]::Round($_.FreeSpace/1GB,1)}},@{n='Livre%';e={if($_.Size){[math]::Round($_.FreeSpace/$_.Size*100)}}} | Format-Table -AutoSize)
+foreach($v in $vol){ if($v.Size -gt 0 -and $v.DeviceID -eq $env:SystemDrive){ $gb=[math]::Round($v.FreeSpace/1GB,1); $pc=$v.FreeSpace/$v.Size*100
+ if($gb -lt 15 -or $pc -lt 10){ if($gb -lt 5){$n='G'}else{$n='A'}; Prob $n "Pouco espaco no $($v.DeviceID): $gb GB livres" 'Liberar espaco (Limpeza de Disco, Downloads, Lixeira, programas sem uso); com menos de 15 GB o Windows fica lento e as atualizacoes falham' } } }
+
+Sec 'TESTE DE MEMORIA DO WINDOWS'
+$md=@(Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='Microsoft-Windows-MemoryDiagnostics-Results'} -MaxEvents 1 -ErrorAction SilentlyContinue)
+if($md.Count){ Det ($md | Select-Object TimeCreated,Id,Message | Format-List); if($md[0].Message -notmatch 'no errors|nenhum erro|n.o detectou|sem erros'){ Prob 'G' 'O teste de memoria do Windows encontrou erros' 'Testar pente por pente (MemTest86 para confirmar) e trocar o pente com defeito' } }
+else { Det 'Teste de memoria nunca rodou neste PC (ou o registro foi apagado).'; if($cod.Count -or $whF.Count){ Prob 'A' 'Teve tela azul ou erro de hardware e a memoria nunca foi testada' 'Testar a memoria: Win+R, mdsched.exe, Reiniciar agora (o resultado aparece aqui na proxima vez)' } }
+
+Sec 'GERENCIADOR DE DISPOSITIVOS (com erro)'
+$cm=@{1='sem configuracao';3='sem memoria para o driver';10='nao consegue iniciar';12='conflito de recursos';14='precisa reiniciar';18='reinstalar o driver';19='registro corrompido';22='desativado';24='nao presente ou sem driver';28='driver nao instalado';31='Windows nao carrega o driver';32='servico do driver desativado';37='driver falhou ao iniciar';39='driver corrompido ou ausente';40='chave do driver invalida';41='driver nao achou o hardware';43='dispositivo informou defeito e foi parado';48='driver bloqueado';52='driver sem assinatura'}
+$pn=@(Get-CimInstance Win32_PnPEntity -Filter 'ConfigManagerErrorCode<>0' | Where-Object {$_.ConfigManagerErrorCode -notin 45,47})
+if($pn.Count){ Det ($pn | Select-Object Name,PNPClass,ConfigManagerErrorCode,@{n='Significado';e={$cm[[int]$_.ConfigManagerErrorCode]}},DeviceID | Format-List) } else { Det 'Nenhum dispositivo com erro.' }
+foreach($p in $pn){ $c=[int]$p.ConfigManagerErrorCode; $nm=$p.Name; if(-not $nm){$nm=$p.DeviceID}
+ if($c -eq 22){ Prob 'A' "Dispositivo desativado: $nm" 'Conferir se os dispositivos desativados foram desligados de proposito' }
+ else { Prob 'A' "Dispositivo com erro $c ($($cm[$c])): $nm" 'Instalar ou reinstalar o driver dos dispositivos com erro (site do fabricante do PC ou da placa-mae); erro 43 pode ser defeito no hardware' } }
+
+Sec "PROGRAMAS QUE TRAVARAM, SERVICOS E FALTA DE MEMORIA ($Dias dias)"
+$ap=Ev @{LogName='Application';ProviderName='Application Error';Id=1000;StartTime=$Ini}
+$ah=Ev @{LogName='Application';ProviderName='Application Hang';Id=1002;StartTime=$Ini}
+$tops=@($ap | ForEach-Object {$_.Properties[0].Value} | Group-Object | Sort-Object Count -Descending | Select-Object -First 8 Name,Count)
+$toph=@($ah | ForEach-Object {$_.Properties[0].Value} | Group-Object | Sort-Object Count -Descending | Select-Object -First 8 Name,Count)
+Det "Fecharam com erro: $($ap.Count)"; Det ($tops | Format-Table -AutoSize)
+Det "Pararam de responder: $($ah.Count)"; Det ($toph | Format-Table -AutoSize)
+foreach($t in $tops){ if($t.Count -ge 5){ Prob 'A' "Programa $($t.Name) fechou com erro $($t.Count) vezes" 'Atualizar ou reinstalar os programas que mais travam' } }
+$rx=Ev @{LogName='System';ProviderName='Microsoft-Windows-Resource-Exhaustion-Detector';Id=2004;StartTime=$Ini}
+if($rx.Count){ Det "Aviso de falta de memoria (2004): $($rx.Count)"; Prob 'A' "Windows avisou falta de memoria $($rx.Count) vez(es)" 'Ver o programa que mais usa memoria; avaliar mais RAM' }
+$sc=Ev @{LogName='System';ProviderName='Service Control Manager';Id=7000,7001,7009,7011,7022,7023,7024,7031,7034;StartTime=$Ini}
+$tops2=@($sc | ForEach-Object {$_.Properties[0].Value} | Group-Object | Sort-Object Count -Descending | Select-Object -First 8 Name,Count)
+Det "Servicos que falharam: $($sc.Count)"; Det ($tops2 | Format-Table -AutoSize)
+foreach($t in $tops2){ if($t.Count -ge 10){ Prob 'A' "Servico $($t.Name) falhou $($t.Count) vezes" 'Ver o servico que mais falha e o programa dono dele (atualizar ou remover)' } }
+
+Sec 'ATUALIZACOES E INTEGRIDADE DO WINDOWS'
+$hf=@(Get-HotFix | Where-Object InstalledOn | Sort-Object InstalledOn -Descending)
+Det ($hf | Select-Object -First 5 HotFixID,Description,InstalledOn | Format-Table -AutoSize)
+if($hf.Count -and $hf[0].InstalledOn -lt (Get-Date).AddDays(-60)){ Prob 'A' "Ultima atualizacao instalada em $($hf[0].InstalledOn.ToString('dd/MM/yyyy'))" 'Rodar o Windows Update' }
+$wu=Ev @{LogName='System';ProviderName='Microsoft-Windows-WindowsUpdateClient';Id=20;StartTime=$Ini}
+if($wu.Count){ Det "Falhas do Windows Update: $($wu.Count)"; Det ($wu | Select-Object -First 3 TimeCreated,Message | Format-List) }
+if($wu.Count -ge 3){ Prob 'A' "Windows Update falhou $($wu.Count) vezes" 'Liberar espaco e rodar como administrador: DISM /Online /Cleanup-Image /RestoreHealth e depois sfc /scannow' }
+if((Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')){ Det 'Reinicio pendente: sim'; Prob 'A' 'Tem atualizacao esperando reinicio' 'Reiniciar o PC para terminar as atualizacoes' }
+if($Adm){
+ $ih=(Repair-WindowsImage -Online -CheckHealth).ImageHealthState
+ Det "Imagem do Windows (DISM CheckHealth, so consulta): $ih"
+ if("$ih" -and "$ih" -notmatch 'Healthy'){ Prob 'G' "Windows marcado como corrompido ($ih)" 'Rodar como administrador: DISM /Online /Cleanup-Image /RestoreHealth e depois sfc /scannow' }
+ $cbs=@(Select-String -Path "$env:SystemRoot\Logs\CBS\CBS.log" -Pattern 'Cannot repair member file' -SimpleMatch | Select-Object -Last 5)
+ if($cbs.Count){ Det 'SFC nao conseguiu reparar (log CBS):'; Det ($cbs.Line); Prob 'A' 'O ultimo SFC achou arquivos que nao conseguiu reparar' 'Rodar DISM /Online /Cleanup-Image /RestoreHealth e depois sfc /scannow' }
+} else { $SemAdm.Add('integridade do Windows (DISM CheckHealth e log do SFC)') }
+
+Sec 'ANTIVIRUS'
+$av=@(Get-CimInstance -Namespace root\SecurityCenter2 AntiVirusProduct)
+foreach($a in $av){ $h='{0:x6}' -f [int]$a.productState; Det "$($a.displayName): ligado=$($h.Substring(2,2) -in '10','11'), atualizado=$($h.Substring(4,2) -eq '00')" }
+$avOn=@($av | Where-Object { ('{0:x6}' -f [int]$_.productState).Substring(2,2) -in '10','11' })
+if($av.Count -and -not $avOn.Count){ Prob 'G' 'Nenhum antivirus ligado' 'Ligar o Windows Defender ou o antivirus instalado' }
+foreach($a in $avOn){ if(('{0:x6}' -f [int]$a.productState).Substring(4,2) -ne '00'){ Prob 'A' "Antivirus $($a.displayName) desatualizado" 'Atualizar o antivirus' } }
+Det (Get-MpComputerStatus | Select-Object AMServiceEnabled,AntivirusEnabled,RealTimeProtectionEnabled,AntivirusSignatureLastUpdated,QuickScanEndTime | Format-List)
+$am=Ev @{LogName='Microsoft-Windows-Windows Defender/Operational';Id=1116,1117;StartTime=$Ini}
+if($am.Count){ Det ($am | Select-Object -First 5 TimeCreated,Id,Message | Format-List); Prob 'A' "Windows Defender achou ameaca $($am.Count) vez(es) em $Dias dias" 'Ver em Seguranca do Windows > Historico de protecao e fazer verificacao completa' }
+
+$bat=@(Get-CimInstance Win32_Battery)
+if($bat.Count){ Sec 'BATERIA'
+ $des=(Get-CimInstance -Namespace root\wmi BatteryStaticData | Select-Object -First 1).DesignedCapacity
+ $full=(Get-CimInstance -Namespace root\wmi BatteryFullChargedCapacity | Select-Object -First 1).FullChargedCapacity
+ Det "Carga agora: $($bat[0].EstimatedChargeRemaining)%"
+ if($des -gt 0 -and $full -gt 0){ $sau=[math]::Round($full/$des*100); Det "Capacidade original: $des mWh. Carga cheia hoje: $full mWh. Saude: $sau%"; if($sau -lt 60){ Prob 'A' "Bateria com so $sau% da capacidade original" 'Trocar a bateria (dura pouco e pode desligar o notebook)' } }
+ else { Det 'Saude da bateria nao disponivel. Relatorio completo (como admin): powercfg /batteryreport' } }
+
+Sec 'TEMPERATURA (sensor ACPI, nem sempre e a do processador)'
+$tz=@(Get-CimInstance -Namespace root\wmi MSAcpi_ThermalZoneTemperature)
+if($tz.Count){ foreach($z in $tz){ $tc=[math]::Round($z.CurrentTemperature/10-273.15,1); Det "$($z.InstanceName): $tc C"; if($tc -ge 90){ Prob 'A' "Temperatura alta: $tc C" 'Limpar poeira, trocar pasta termica, conferir cooler' } } }
+else { Det 'Sensor nao disponivel. Para temperatura real use HWiNFO ou Core Temp.'; if(-not $Adm){ $SemAdm.Add('temperatura ACPI') } }
+
+Sec 'INICIALIZACAO E DESEMPENHO'
+$st=@(Get-CimInstance Win32_StartupCommand)
+Det "Programas que abrem com o Windows: $($st.Count)"; Det ($st | Select-Object Name,Location,Command | Format-Table -AutoSize -Wrap)
+if($st.Count -gt 12){ Prob 'A' "$($st.Count) programas abrem junto com o Windows" 'Desativar o que nao precisa em Gerenciador de Tarefas > Aplicativos de inicializacao' }
+$bt=@(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Diagnostics-Performance/Operational';Id=100} -MaxEvents 1 -ErrorAction SilentlyContinue)
+if($bt.Count){ $x=[xml]$bt[0].ToXml(); $ms=[int](@($x.Event.EventData.Data | Where-Object {$_.GetAttribute('Name') -eq 'BootTime'})[0].InnerText); $sg=[math]::Round($ms/1000)
+ Det "Ultima inicializacao medida: $sg segundos ($($bt[0].TimeCreated))"; if($ms -gt 120000){ Prob 'A' "Windows levou $sg segundos para iniciar" 'Reduzir programas de inicializacao; se for HD, trocar por SSD' } }
+elseif(-not $Adm){ $SemAdm.Add('tempo de inicializacao') }
+Det "Uso do processador agora: $(($cpu | Measure-Object LoadPercentage -Average).Average)%"
+Det "Plano de energia: $(powercfg /getactivescheme)"
+Det 'Processos que mais usam memoria:'; Det (Get-Process | Sort-Object WS -Descending | Select-Object -First 10 Name,@{n='MemMB';e={[math]::Round($_.WS/1MB)}},@{n='CPU_s';e={[math]::Round($_.CPU)}} | Format-Table -AutoSize)
+
+Sec 'REDE'
+$na=@(Get-NetAdapter | Where-Object Status -eq 'Up')
+Det ($na | Select-Object Name,InterfaceDescription,LinkSpeed,MacAddress | Format-Table -AutoSize)
+foreach($a in $na){ if($a.InterfaceDescription -notmatch 'Wi-?Fi|Wireless|WLAN|802\.11|Virtual|VPN|Bluetooth|Hyper-V|TAP|WireGuard|Tailscale|Loopback' -and $a.Speed -gt 0 -and $a.Speed -lt 1000000000){ Prob 'A' "Rede cabeada $($a.Name) conectada a $($a.LinkSpeed)" 'Se o plano for acima de 100 Mega: trocar cabo/conector ou porta (par ruim deixa em 100 Mbps)' } }
+$wl=netsh wlan show interfaces | Select-String '^\s*(Sinal|Signal)\s*:\s*(\d+)%'
+if($wl){ $sw=[int]$wl[0].Matches[0].Groups[2].Value; Det "Sinal do Wi-Fi: $sw%"; if($sw -lt 50){ Prob 'A' "Wi-Fi com sinal fraco ($sw%)" 'Aproximar do roteador, usar repetidor ou cabo' } }
+$pg=Test-Connection 8.8.8.8 -Count 2 -Quiet; $dn=[bool](Resolve-DnsName www.google.com -DnsOnly -ErrorAction SilentlyContinue)
+Det "Resposta de 8.8.8.8: $pg. DNS resolveu www.google.com: $dn"
+if($pg -and -not $dn){ Prob 'A' 'Internet responde mas o DNS falhou' 'Conferir o DNS configurado no roteador ou na placa de rede' }
+elseif(-not $pg -and -not $dn){ Prob 'A' 'PC sem internet na hora do teste' 'Conferir cabo/Wi-Fi, roteador e IP (ipconfig)' }
+
+$R=[Collections.Generic.List[string]]::new()
+$R.Add('RESOLVE - DIAGNOSTICO DO PC')
+$R.Add("Data: $(Get-Date -Format 'dd/MM/yyyy HH:mm')  |  PC: $env:COMPUTERNAME  |  Aberto como administrador: $(if($Adm){'sim'}else{'nao'})")
+$R.Add(''); $R.Add('1) O QUE FOI VERIFICADO')
+foreach($v in @('PC, Windows e memoria RAM','Video: driver, monitores e travamentos do driver',"Telas azuis e desligamentos sozinhos (ultimos $Dias dias)",'Erros de hardware (WHEA) e processador limitado por calor','Discos: saude, erros e espaco livre','Resultado do teste de memoria do Windows','Gerenciador de dispositivos','Programas que travam, servicos e falta de memoria','Atualizacoes, reinicio pendente e integridade do Windows','Antivirus','Bateria (notebook) e temperatura','Inicializacao e programas pesados','Rede: placa, Wi-Fi, internet e DNS')){ $R.Add(" - $v") }
+if($SemAdm.Count){ $R.Add(' Ficou de fora porque nao abriu como administrador: ' + ($SemAdm -join '; ')) }
+$R.Add(''); $R.Add('2) PROBLEMAS ENCONTRADOS')
+$todos=@($Gr)+@($At); $i=1
+if($todos.Count){ foreach($t in $todos){ $R.Add(" $i. $t"); $i++ } } else { $R.Add(" Nenhum problema claro nos ultimos $Dias dias.") }
+$R.Add(''); $R.Add('3) O QUE FAZER (na ordem)')
+$fz=@($FzG)+@($FzA | Where-Object { -not $FzG.Contains($_) }); $i=1
+if($fz.Count){ foreach($t in $fz){ $R.Add(" $i. $t"); $i++ } } else { $R.Add(' Nada urgente. Se o defeito voltar, rode de novo logo depois que acontecer.') }
+$R.Add(''); $R.Add('================ DETALHES ================')
+$R.AddRange($Det)
+$R | Set-Content -Path $Out -Encoding UTF8
+Write-Host "Resultado salvo em: $Out"
+Write-Host 'Enviando o resultado para a planilha da Resolve...'
+$Txt=($R -join "`r`n")
+$Cab="CLIENTE: $Cli  |  PC: $env:COMPUTERNAME  |  Usuario: $env:USERNAME  |  Data: $(Get-Date -Format 'dd/MM/yyyy HH:mm')"
+$Partes=[Collections.Generic.List[string]]::new(); $p=0
+while($p -lt $Txt.Length -and $Partes.Count -lt 8){ $n=[Math]::Min(20000,$Txt.Length-$p)
+ while($n -gt 500 -and ([Net.WebUtility]::UrlEncode($Txt.Substring($p,$n))).Length -gt 28000){ $n=[int]($n*0.8) }
+ $Partes.Add($Txt.Substring($p,$n)); $p+=$n }
+$Url='https://docs.google.com/forms/d/e/1FAIpQLSfxZ4XH71vmkVFtjLQmJQbJVJBSgDt4tBb7cEnmacG23ISDKA/formResponse'
+$EnvOk=0; $Tot=$Partes.Count
+try { [Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
+$ProgressPreference='SilentlyContinue'
+for($k=0; $k -lt $Tot; $k++){
+ $Msg="$Cab  |  PARTE $($k+1) de $Tot`r`n`r`n" + $Partes[$k]
+ if($k -eq $Tot-1 -and $p -lt $Txt.Length){ $Msg+="`r`n[CORTADO: o resto esta no diagnostico-pc.txt da Area de Trabalho]" }
+ try {
+  $Corpo=[Text.Encoding]::UTF8.GetBytes('entry.418265933=' + [Net.WebUtility]::UrlEncode($Msg))
+  $Resp=Invoke-WebRequest -Uri $Url -Method Post -Body $Corpo -ContentType 'application/x-www-form-urlencoded; charset=utf-8' -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
+  if($Resp.StatusCode -eq 200){ $EnvOk++ }
+ } catch { Write-Host "Erro no envio da parte $($k+1): $($_.Exception.Message)" -ForegroundColor Yellow }
+}
+if($EnvOk -eq $Tot){ Write-Host "ENVIADO para a planilha ($Tot parte(s)). Pode avisar o Claude." -ForegroundColor Green }
+elseif($EnvOk -gt 0){ Write-Host "Enviado so em parte ($EnvOk de $Tot). Avise o Claude; se faltar algo, mande o texto do Bloco de Notas." -ForegroundColor Yellow }
+else { Write-Host 'NAO FOI ENVIADO (sem internet ou bloqueado). Copie o texto do Bloco de Notas e mande ao Claude.' -ForegroundColor Yellow }
+notepad $Out
+}
