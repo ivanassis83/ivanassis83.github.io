@@ -193,6 +193,52 @@ Det "Resposta de 8.8.8.8: $pg. DNS resolveu www.google.com: $dn"
 if($pg -and -not $dn){ Prob 'A' 'Internet responde mas o DNS falhou' 'Conferir o DNS configurado no roteador ou na placa de rede' }
 elseif(-not $pg -and -not $dn){ Prob 'A' 'PC sem internet na hora do teste' 'Conferir cabo/Wi-Fi, roteador e IP (ipconfig)' }
 
+
+# ---- reparos que este comando sabe fazer (numeros fixos) ----
+$Rep=@(
+ [pscustomobject]@{N=1;Adm=$true;Nome='Corrigir arquivos do Windows (DISM + SFC)';Faz='Roda DISM /Online /Cleanup-Image /RestoreHealth e depois sfc /scannow. Demora 15 a 40 min e precisa de internet.'}
+ [pscustomobject]@{N=2;Adm=$true;Nome='Verificar e corrigir o disco do Windows no proximo reinicio (chkdsk)';Faz="Marca o $env:SystemDrive para o Windows rodar a verificacao de disco (chkdsk /f) no proximo reinicio. Pode demorar no reinicio."}
+ [pscustomobject]@{N=3;Adm=$true;Nome='Limpar temporarios e Limpeza de Disco';Faz='Apaga arquivos temporarios (pasta Temp do usuario e do Windows, mais de 1 dia), o cache de download do Windows Update e roda a Limpeza de Disco so em itens seguros. Nao mexe em Documentos, Downloads, Lixeira nem Windows.old.'}
+ [pscustomobject]@{N=4;Adm=$true;Nome='Resetar a rede (DNS e Winsock)';Faz='Anota a configuracao de rede atual no log, limpa o cache de DNS e reseta o Winsock. Precisa reiniciar. Nao mexe em IP fixo.'}
+ [pscustomobject]@{N=5;Adm=$true;Nome='Windows Update: baixar e instalar atualizacoes';Faz='Procura e instala as atualizacoes pendentes do Windows (nao instala troca de versao do Windows nem opcionais). Pode demorar e pedir reinicio.'}
+ [pscustomobject]@{N=6;Adm=$true;Nome='Drivers pelo Windows Update';Faz='Procura e instala drivers oferecidos pelo Windows Update (inclui os opcionais).'}
+ [pscustomobject]@{N=7;Adm=$false;Nome='Atualizar programas (winget upgrade)';Faz='Atualiza os programas instalados pelo winget oficial (winget upgrade --all --source winget), aceitando os termos de licenca dos programas.'}
+ [pscustomobject]@{N=8;Adm=$true;Nome='Ativar arquivo de tela azul (minidump)';Faz='Liga o "despejo de memoria pequeno" para gravar o motivo da proxima tela azul em C:\Windows\Minidump.'}
+ [pscustomobject]@{N=9;Adm=$true;Nome='Teste de memoria RAM no proximo reinicio';Faz='Agenda o Diagnostico de Memoria do Windows para o proximo reinicio (15 a 30 min). O resultado aparece no proximo diagnostico.'}
+ [pscustomobject]@{N=10;Adm=$true;Nome='Verificacao rapida de virus (Windows Defender)';Faz='Atualiza o Defender e faz verificacao rapida (5 a 20 min). O Defender trata o que achar do jeito padrao dele.'}
+ [pscustomobject]@{N=11;Adm=$false;Nome='Instalar programa pelo winget (ID informado pelo Claude)';Faz='Pede o ID do winget, mostra o programa e instala da fonte oficial do winget, aceitando os termos de licenca do programa.'}
+ [pscustomobject]@{N=12;Adm=$false;Nome='Reiniciar o PC (no final)';Faz='Reinicia em 60 segundos depois de salvar e enviar o log. Para cancelar: shutdown /a'}
+)
+$Sug=[ordered]@{}
+function Sugere($n,$m){ $n="$n"; if(-not $Sug.Contains($n)){ $Sug[$n]=$m } }
+$DiscoRuim=[bool](@($pd | Where-Object {"$($_.HealthStatus)" -and "$($_.HealthStatus)" -notmatch '^(Healthy|0)$'}).Count -or @($dd | Where-Object {$_.Status -and $_.Status -ne 'OK'}).Count -or @($rc | Where-Object {($_.ErrosLeitura -gt 0) -or ($_.ErrosEscrita -gt 0)}).Count)
+if("$ih" -and "$ih" -notmatch 'Healthy'){ Sugere 1 "Windows marcado como corrompido ($ih)" }
+elseif($cbs.Count){ Sugere 1 'O ultimo SFC deixou arquivos sem reparar' }
+elseif($wu.Count -ge 3){ Sugere 1 "Windows Update falhou $($wu.Count) vezes" }
+elseif(@($cod | Where-Object {$_ -in '0x0000003b','0x000000ef','0x00000139'}).Count){ Sugere 1 'Tela azul ligada a arquivo do sistema ou driver' }
+$ntfs=@($de | Where-Object {$_.Id -in 55,98})
+if($ntfs.Count -and -not $DiscoRuim){ Sugere 2 "Erro no sistema de arquivos (NTFS) $($ntfs.Count) vez(es)" }
+$sysv=@($vol | Where-Object {$_.DeviceID -eq $env:SystemDrive -and $_.Size -gt 0})
+if($sysv.Count){ $gbL=[math]::Round($sysv[0].FreeSpace/1GB,1); if($gbL -lt 15 -or ($sysv[0].FreeSpace/$sysv[0].Size*100) -lt 10){ Sugere 3 "So $gbL GB livres no $env:SystemDrive" } }
+if($wu.Count -ge 3){ Sugere 3 'Windows Update falhando (limpar o cache de download ajuda)' }
+if($na.Count -and -not $dn){ if($pg){ Sugere 4 'Internet responde mas o DNS falhou' } else { Sugere 4 'PC sem internet no teste, com a placa de rede ligada' } }
+if($hf.Count -and $hf[0].InstalledOn -lt (Get-Date).AddDays(-60)){ Sugere 5 "Ultima atualizacao instalada em $($hf[0].InstalledOn.ToString('dd/MM/yyyy'))" }
+elseif($wu.Count -ge 3){ Sugere 5 "Windows Update falhou $($wu.Count) vezes" }
+$pnE=@($pn | Where-Object {[int]$_.ConfigManagerErrorCode -ne 22})
+if(@($gpu | Where-Object {$_.Name -match 'Basic Display|Basic Render|B.sico da Microsoft|Microsoft Basic'}).Count){ Sugere 6 'Video sem driver do fabricante' }
+elseif($pnE.Count){ Sugere 6 "$($pnE.Count) dispositivo(s) com erro ou sem driver" }
+$topc=@($tops | Where-Object {$_.Count -ge 5})
+if($topc.Count){ Sugere 7 "Programa $($topc[0].Name) fechou com erro $($topc[0].Count) vezes" }
+if($cc -eq 0){ Sugere 8 'Windows nao grava arquivo de tela azul' }
+$codMem=@($cod | Where-Object {$_ -in '0x0000001a','0x00000050','0x0000012b','0x00000019','0x0000000a'})
+if(-not $md.Count -and ($cod.Count -or $whF.Count)){ Sugere 9 'Teve tela azul ou erro de hardware e a memoria nunca foi testada' }
+elseif($codMem.Count -and $md.Count -and $md[0].TimeCreated -lt (Get-Date).AddDays(-30)){ Sugere 9 'Tela azul ligada a memoria e o ultimo teste tem mais de 30 dias' }
+$mps=Get-MpComputerStatus
+if($am.Count){ Sugere 10 "Defender achou ameaca $($am.Count) vez(es) em $Dias dias" }
+elseif($mps -and $mps.AntivirusEnabled -and $mps.AntivirusSignatureLastUpdated -and $mps.AntivirusSignatureLastUpdated -lt (Get-Date).AddDays(-7)){ Sugere 10 'Assinaturas do Defender com mais de 7 dias' }
+$RebPend=(Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
+if($RebPend){ Sugere 12 'Tem atualizacao esperando reinicio' } elseif($up -gt 7){ Sugere 12 "PC ha $up dias sem reiniciar" }
+
 $R=[Collections.Generic.List[string]]::new()
 $R.Add('RESOLVE - DIAGNOSTICO DO PC')
 $R.Add("Data: $(Get-Date -Format 'dd/MM/yyyy HH:mm')  |  PC: $env:COMPUTERNAME  |  Aberto como administrador: $(if($Adm){'sim'}else{'nao'})")
@@ -205,6 +251,9 @@ if($todos.Count){ foreach($t in $todos){ $R.Add(" $i. $t"); $i++ } } else { $R.A
 $R.Add(''); $R.Add('3) O QUE FAZER (na ordem)')
 $fz=@($FzG)+@($FzA | Where-Object { -not $FzG.Contains($_) }); $i=1
 if($fz.Count){ foreach($t in $fz){ $R.Add(" $i. $t"); $i++ } } else { $R.Add(' Nada urgente. Se o defeito voltar, rode de novo logo depois que acontecer.') }
+$R.Add(''); $R.Add('4) REPAROS QUE ESTE COMANDO PODE FAZER AGORA (numeros do menu)')
+if($DiscoRuim){ $R.Add(' ATENCAO: disco com defeito. Fazer backup antes de qualquer reparo; chkdsk nao foi sugerido.') }
+if($Sug.Count){ foreach($k in $Sug.Keys){ $R.Add(" $k. $(($Rep | Where-Object N -eq $k).Nome) - motivo: $($Sug[$k])") } } else { $R.Add(' Nenhum reparo automatico indicado.') }
 $R.Add(''); $R.Add('================ DETALHES ================')
 $R.AddRange($Det)
 $R | Set-Content -Path $Out -Encoding UTF8
@@ -212,25 +261,196 @@ Write-Host "Resultado salvo em: $Out"
 Write-Host 'Enviando o resultado para a planilha da Resolve...'
 $Txt=($R -join "`r`n")
 $Cab="CLIENTE: $Cli  |  PC: $env:COMPUTERNAME  |  Usuario: $env:USERNAME  |  Data: $(Get-Date -Format 'dd/MM/yyyy HH:mm')"
-$Partes=[Collections.Generic.List[string]]::new(); $p=0
-while($p -lt $Txt.Length -and $Partes.Count -lt 8){ $n=[Math]::Min(20000,$Txt.Length-$p)
- while($n -gt 500 -and ([Net.WebUtility]::UrlEncode($Txt.Substring($p,$n))).Length -gt 28000){ $n=[int]($n*0.8) }
- $Partes.Add($Txt.Substring($p,$n)); $p+=$n }
-$Url='https://docs.google.com/forms/d/e/1FAIpQLSfxZ4XH71vmkVFtjLQmJQbJVJBSgDt4tBb7cEnmacG23ISDKA/formResponse'
-$EnvOk=0; $Tot=$Partes.Count
-try { [Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
-$ProgressPreference='SilentlyContinue'
-for($k=0; $k -lt $Tot; $k++){
- $Msg="$Cab  |  PARTE $($k+1) de $Tot`r`n`r`n" + $Partes[$k]
- if($k -eq $Tot-1 -and $p -lt $Txt.Length){ $Msg+="`r`n[CORTADO: o resto esta no diagnostico-pc.txt da Area de Trabalho]" }
- try {
-  $Corpo=[Text.Encoding]::UTF8.GetBytes('entry.418265933=' + [Net.WebUtility]::UrlEncode($Msg))
-  $Resp=Invoke-WebRequest -Uri $Url -Method Post -Body $Corpo -ContentType 'application/x-www-form-urlencoded; charset=utf-8' -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
-  if($Resp.StatusCode -eq 200){ $EnvOk++ }
- } catch { Write-Host "Erro no envio da parte $($k+1): $($_.Exception.Message)" -ForegroundColor Yellow }
+function Enviar($Txt,$Cab,$Arq){
+ $Partes=[Collections.Generic.List[string]]::new(); $p=0
+ while($p -lt $Txt.Length -and $Partes.Count -lt 8){ $n=[Math]::Min(20000,$Txt.Length-$p)
+  while($n -gt 500 -and ([Net.WebUtility]::UrlEncode($Txt.Substring($p,$n))).Length -gt 28000){ $n=[int]($n*0.8) }
+  $Partes.Add($Txt.Substring($p,$n)); $p+=$n }
+ $Url='https://docs.google.com/forms/d/e/1FAIpQLSfxZ4XH71vmkVFtjLQmJQbJVJBSgDt4tBb7cEnmacG23ISDKA/formResponse'
+ $EnvOk=0; $Tot=$Partes.Count
+ try { [Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
+ $ProgressPreference='SilentlyContinue'
+ for($k=0; $k -lt $Tot; $k++){
+  $Msg="$Cab  |  PARTE $($k+1) de $Tot`r`n`r`n" + $Partes[$k]
+  if($k -eq $Tot-1 -and $p -lt $Txt.Length){ $Msg+="`r`n[CORTADO: o resto esta no $Arq da Area de Trabalho]" }
+  try {
+   $Corpo=[Text.Encoding]::UTF8.GetBytes('entry.418265933=' + [Net.WebUtility]::UrlEncode($Msg))
+   $Resp=Invoke-WebRequest -Uri $Url -Method Post -Body $Corpo -ContentType 'application/x-www-form-urlencoded; charset=utf-8' -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
+   if($Resp.StatusCode -eq 200){ $EnvOk++ }
+  } catch { Write-Host "Erro no envio da parte $($k+1): $($_.Exception.Message)" -ForegroundColor Yellow }
+ }
+ if($EnvOk -eq $Tot){ Write-Host "ENVIADO para a planilha ($Tot parte(s)). Pode avisar o Claude." -ForegroundColor Green }
+ elseif($EnvOk -gt 0){ Write-Host "Enviado so em parte ($EnvOk de $Tot). Avise o Claude; se faltar algo, mande o texto do $Arq." -ForegroundColor Yellow }
+ else { Write-Host "NAO FOI ENVIADO (sem internet ou bloqueado). Mande ao Claude o texto do $Arq (Area de Trabalho)." -ForegroundColor Yellow }
 }
-if($EnvOk -eq $Tot){ Write-Host "ENVIADO para a planilha ($Tot parte(s)). Pode avisar o Claude." -ForegroundColor Green }
-elseif($EnvOk -gt 0){ Write-Host "Enviado so em parte ($EnvOk de $Tot). Avise o Claude; se faltar algo, mande o texto do Bloco de Notas." -ForegroundColor Yellow }
-else { Write-Host 'NAO FOI ENVIADO (sem internet ou bloqueado). Copie o texto do Bloco de Notas e mande ao Claude.' -ForegroundColor Yellow }
-notepad $Out
+Enviar $Txt $Cab 'diagnostico-pc.txt'
+
+# ================= REPAROS (so roda o que for escolhido e confirmado com S) =================
+Write-Host ''
+Write-Host '================ REPAROS ================' -ForegroundColor White
+if($DiscoRuim){ Write-Host 'ATENCAO: o disco tem sinal de defeito. Faca backup dos arquivos do cliente antes de qualquer reparo.' -ForegroundColor Red }
+if($Sug.Count){
+ Write-Host 'Sugeridos para este PC:' -ForegroundColor Yellow
+ foreach($k in $Sug.Keys){ $it=$Rep | Where-Object N -eq $k; Write-Host ("  {0,2}. {1}" -f $k,$it.Nome) -ForegroundColor Yellow; Write-Host "      motivo: $($Sug[$k])" }
+} else { Write-Host 'Nenhum reparo automatico indicado pelo diagnostico.' -ForegroundColor Green }
+Write-Host 'Outros (so se o Claude ou voce quiser):' -ForegroundColor DarkGray
+foreach($it in $Rep){ if(-not $Sug.Contains("$($it.N)")){ Write-Host ("  {0,2}. {1}" -f $it.N,$it.Nome) -ForegroundColor DarkGray } }
+if(-not $Adm){ Write-Host 'Aberto SEM administrador: so 7, 11 e 12 funcionam. Para os outros, abra o PowerShell como administrador e rode de novo.' -ForegroundColor Yellow }
+Write-Host 'Dica: se o diagnostico foi enviado, voce pode perguntar ao Claude antes de escolher (a tela fica esperando).' -ForegroundColor DarkGray
+$Esc=@()
+while($true){
+ $resp=Read-Host 'Numeros dos reparos para fazer (ex.: 1,3) ou Enter para NAO fazer nada'
+ if(-not "$resp".Trim()){ break }
+ $ok=$true; $Esc=@()
+ foreach($t in ("$resp" -split '[,; ]+' | Where-Object {$_})){
+  $v=0; if(-not [int]::TryParse($t,[ref]$v) -or -not ($Rep | Where-Object N -eq $v)){ Write-Host "Numero invalido: $t" -ForegroundColor Red; $ok=$false; continue }
+  $it=$Rep | Where-Object N -eq $v
+  if($it.Adm -and -not $Adm){ Write-Host "O $v precisa de administrador. Tire da lista ou abra como administrador." -ForegroundColor Red; $ok=$false; continue }
+  if($Esc -notcontains $v){ $Esc+=$v }
+ }
+ if($ok -and $Esc.Count){ break }
+ $Esc=@()
+}
+if(-not $Esc.Count){ Write-Host 'Nenhum reparo feito. Nada foi alterado no PC.' -ForegroundColor Green; notepad $Out; return }
+
+$WG=$null
+if(($Esc -contains 7) -or ($Esc -contains 11)){
+ $c=Get-Command winget -ErrorAction SilentlyContinue
+ if($c){ $WG=$c.Source } else { $WG=@(Get-ChildItem "$env:ProgramFiles\WindowsApps\Microsoft.DesktopAppInstaller_*_x64__8wekyb3d8bbwe\winget.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1).FullName }
+}
+$Ids=@()
+if($Esc -contains 11){
+ if(-not $WG){ Write-Host 'winget nao encontrado: o 11 sera pulado (instale o "Instalador de Aplicativo" pela Microsoft Store).' -ForegroundColor Yellow }
+ else {
+  $ent=Read-Host 'ID do winget do programa (o Claude informa; mais de um separado por virgula)'
+  foreach($t in ("$ent" -split '[,; ]+' | Where-Object {$_})){
+   if($t -match '^[A-Za-z0-9][A-Za-z0-9.+_-]{1,99}$'){ Write-Host "--- $t ---" -ForegroundColor Cyan; & $WG show --id $t -e --source winget --accept-source-agreements; if($LASTEXITCODE -eq 0){ $Ids+=$t } else { Write-Host "ID $t nao encontrado no winget: sera pulado." -ForegroundColor Yellow } }
+   else { Write-Host "ID invalido, pulado: $t" -ForegroundColor Yellow } } }
+}
+
+Write-Host ''
+Write-Host 'VOU FAZER, nesta ordem:' -ForegroundColor White
+if($Adm -and @($Esc | Where-Object {$_ -ne 12}).Count){ Write-Host ' - Antes: criar ponto de restauracao (liga a Protecao do Sistema no disco do Windows se estiver desligada)' }
+$Ordem=@(8,3,1,2,4,10,5,6,7,11,9,12)
+$Fila=@($Ordem | Where-Object { $Esc -contains $_ })
+foreach($n in $Fila){ $it=$Rep | Where-Object N -eq $n; Write-Host " - $n. $($it.Nome): $($it.Faz)"; if($n -eq 11){ Write-Host "     Programas: $(if($Ids.Count){$Ids -join ', '}else{'nenhum valido'})" } }
+$conf=Read-Host 'Digite S para confirmar (qualquer outra coisa cancela)'
+if("$conf".Trim() -notmatch '^[sS]$'){ Write-Host 'Cancelado. Nada foi alterado no PC.' -ForegroundColor Green; notepad $Out; return }
+
+$L=[Collections.Generic.List[string]]::new()
+$Est=@{Reiniciar=$false}
+$OutR=Join-Path $Desk 'reparos-pc.txt'
+function Log($t){ $s="[$(Get-Date -Format 'HH:mm:ss')] $t"; $L.Add($s); Write-Host $s -ForegroundColor Cyan }
+function Roda($exe,[string[]]$a,[int]$max=15){
+ Write-Host "> $exe $($a -join ' ')" -ForegroundColor DarkGray
+ $buf=[Collections.Generic.List[string]]::new()
+ & $exe @a 2>&1 | ForEach-Object { $s=("$_" -replace "`0",'').TrimEnd(); if($s.Trim()){ Write-Host $s; if($s -notmatch '^\s*\[?[=\-\\/|. ]*\d{1,3}([.,]\d+)?\s?%' -and $s -notmatch '[\u2580-\u259F]' -and $s.Trim().Length -gt 1){ $buf.Add($s.Trim()) } } }
+ $c=$LASTEXITCODE
+ $L.Add("   > $exe $($a -join ' ')  (codigo de saida: $c)")
+ foreach($x in ($buf | Select-Object -Last $max)){ $L.Add("     $x") }
+ return $c
+}
+function Livre(){ [math]::Round((Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'").FreeSpace/1GB,2) }
+function WU($tipo,$opc){
+ try {
+  $ses=New-Object -ComObject Microsoft.Update.Session; $ses.ClientApplicationID='Resolve'
+  Log "Procurando atualizacoes do tipo $tipo (pode demorar alguns minutos)..."
+  $res=$ses.CreateUpdateSearcher().Search("IsInstalled=0 and IsHidden=0 and Type='$tipo'")
+  $col=New-Object -ComObject Microsoft.Update.UpdateColl
+  foreach($u in $res.Updates){ $cat=(@($u.Categories | ForEach-Object {$_.Name}) -join ',')
+   if($u.BrowseOnly -and -not $opc){ $L.Add("   Opcional, nao instalada: $($u.Title)") }
+   elseif($cat -match 'Upgrades'){ $L.Add("   Troca de versao do Windows, nao instalada (decidir com o cliente): $($u.Title)") }
+   elseif(-not $u.EulaAccepted){ $L.Add("   Pede aceite de termos, nao instalada: $($u.Title)") }
+   else { [void]$col.Add($u); $L.Add("   Para instalar: $($u.Title)") } }
+  if($col.Count -eq 0){ Log 'Nenhuma atualizacao para instalar.'; return }
+  Log "Baixando $($col.Count) atualizacao(oes)..."
+  $dl=$ses.CreateUpdateDownloader(); $dl.Updates=$col; [void]$dl.Download()
+  Log 'Instalando...'
+  $ins=$ses.CreateUpdateInstaller(); $ins.Updates=$col; $r=$ins.Install()
+  $nm=@{0='nao iniciada';1='em andamento';2='ok';3='ok com erros';4='falhou';5='cancelada'}
+  for($i=0;$i -lt $col.Count;$i++){ $L.Add("   $($nm[[int]$r.GetUpdateResult($i).ResultCode]): $($col.Item($i).Title)") }
+  Log "Resultado do Windows Update ($tipo): $($nm[[int]$r.ResultCode])"
+  if($r.RebootRequired){ $Est.Reiniciar=$true; Log 'Precisa reiniciar para terminar as atualizacoes.' }
+ } catch { Log "Erro no Windows Update: $($_.Exception.Message). Abri a tela do Windows Update para fazer manual."; Start-Process 'ms-settings:windowsupdate' }
+}
+
+$Inicio=Get-Date
+$L.Add("RESOLVE - REPAROS DO PC  |  CLIENTE: $Cli  |  PC: $env:COMPUTERNAME  |  $(Get-Date -Format 'dd/MM/yyyy HH:mm')")
+$L.Add("Escolhidos: $($Esc -join ', ')  |  Administrador: $(if($Adm){'sim'}else{'nao'})")
+$L.Add("Espaco livre no $env:SystemDrive antes: $(Livre) GB")
+
+if($Adm -and @($Fila | Where-Object {$_ -ne 12}).Count){
+ $k='HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore'
+ $fq=(Get-ItemProperty $k -Name SystemRestorePointCreationFrequency -ErrorAction SilentlyContinue).SystemRestorePointCreationFrequency
+ $rpOk=$false
+ try {
+  Log 'Criando ponto de restauracao...'
+  [void](Invoke-CimMethod -Namespace root/default -ClassName SystemRestore -MethodName Enable -Arguments @{Drive="$env:SystemDrive\";WaitTillEnabled=$true} -ErrorAction Stop)
+  New-ItemProperty $k -Name SystemRestorePointCreationFrequency -Value 0 -PropertyType DWord -Force | Out-Null
+  $r=Invoke-CimMethod -Namespace root/default -ClassName SystemRestore -MethodName CreateRestorePoint -Arguments @{Description='Resolve - antes dos reparos';RestorePointType=[uint32]0;EventType=[uint32]100} -ErrorAction Stop
+  if($r.ReturnValue -eq 0){ $rpOk=$true; Log 'Ponto de restauracao criado: "Resolve - antes dos reparos".' } else { Log "Ponto de restauracao nao criado (codigo $($r.ReturnValue))." }
+ } catch { Log "Ponto de restauracao nao criado: $($_.Exception.Message)" }
+ finally { if($null -eq $fq){ Remove-ItemProperty $k -Name SystemRestorePointCreationFrequency -ErrorAction SilentlyContinue } else { Set-ItemProperty $k -Name SystemRestorePointCreationFrequency -Value $fq } }
+ if(-not $rpOk){ $c2=Read-Host 'Sem ponto de restauracao. Digite S para continuar mesmo assim (outra coisa para parar)'; if("$c2".Trim() -notmatch '^[sS]$'){ Log 'Parado pelo tecnico antes dos reparos.'; $Fila=@() } }
+}
+
+foreach($n in $Fila){
+ $it=$Rep | Where-Object N -eq $n
+ if($n -eq 12){ continue }
+ $L.Add(''); Log "=== $n. $($it.Nome) ==="
+ try {
+ switch($n){
+  1 { $c=Roda 'dism.exe' @('/Online','/Cleanup-Image','/RestoreHealth'); if($c -eq 0){ Log 'DISM terminou sem erro.' } else { Log "DISM terminou com codigo $c (sem internet ou Windows Update quebrado costumam causar isso)." }
+      $oe=[Console]::OutputEncoding; try { [Console]::OutputEncoding=[Text.Encoding]::Unicode } catch {}
+      $c=Roda 'sfc.exe' @('/scannow') 20
+      try { [Console]::OutputEncoding=$oe } catch {}
+      Log "SFC terminou (codigo $c). Ver as ultimas linhas acima: se diz que reparou, reiniciar; se nao conseguiu reparar, rodar de novo depois do reinicio." }
+  2 { [void](Roda 'fsutil.exe' @('dirty','set',$env:SystemDrive)); [void](Roda 'fsutil.exe' @('dirty','query',$env:SystemDrive)); $Est.Reiniciar=$true; Log "Verificacao do $env:SystemDrive marcada para o proximo reinicio. Nao desligue o PC durante a verificacao." }
+  3 { $a=Livre
+      foreach($pasta in @($env:TEMP,"$env:SystemRoot\Temp")){ if($pasta -and $pasta -match '\\Temp$' -and (Test-Path $pasta)){ $q=0
+        Get-ChildItem $pasta -Recurse -Force -File -ErrorAction SilentlyContinue | Where-Object {$_.LastWriteTime -lt (Get-Date).AddDays(-1)} | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue; if(-not (Test-Path -LiteralPath $_.FullName)){ $q++ } }
+        Log "Temporarios apagados em ${pasta}: $q arquivo(s)" } }
+      $sd="$env:SystemRoot\SoftwareDistribution\Download"
+      if(Test-Path $sd){ Stop-Service wuauserv,bits -Force -ErrorAction SilentlyContinue; Get-ChildItem $sd -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue; Start-Service bits,wuauserv -ErrorAction SilentlyContinue; Log 'Cache de download do Windows Update limpo.' }
+      $vc='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches'
+      $seg=@('Temporary Files','Temporary Setup Files','Thumbnail Cache','Update Cleanup','Delivery Optimization Files','Windows Error Reporting Files','Windows Error Reporting Archive Files','Windows Error Reporting Queue Files','Windows Error Reporting System Archive Files','Windows Error Reporting System Queue Files','Downloaded Program Files','Internet Cache Files','Old ChkDsk Files','Setup Log Files','Windows Upgrade Log Files','D3D Shader Cache')
+      $q=0; foreach($s in $seg){ if(Test-Path "$vc\$s"){ Set-ItemProperty "$vc\$s" -Name StateFlags0777 -Value 2 -Type DWord; $q++ } }
+      if($q){ Log "Limpeza de Disco rodando em $q itens seguros (pode demorar; a janela fecha sozinha)..."
+        $pr=Start-Process cleanmgr.exe -ArgumentList '/sagerun:777' -PassThru
+        if($pr -and -not $pr.WaitForExit(2400000)){ Log 'Limpeza de Disco passou de 40 min; deixei rodando e segui.' } }
+      Get-ChildItem $vc -ErrorAction SilentlyContinue | ForEach-Object { Remove-ItemProperty $_.PSPath -Name StateFlags0777 -ErrorAction SilentlyContinue }
+      $d=Livre; Log "Espaco livre: antes $a GB, agora $d GB (liberou $([math]::Round($d-$a,2)) GB)." }
+  4 { $L.Add('   Rede antes do reset:'); $L.Add(((Get-NetIPConfiguration | Select-Object InterfaceAlias,@{n='IPv4';e={$_.IPv4Address.IPAddress -join ','}},@{n='Gateway';e={$_.IPv4DefaultGateway.NextHop -join ','}},@{n='DNS';e={$_.DNSServer.ServerAddresses -join ','}} | Format-Table -AutoSize | Out-String -Width 200).TrimEnd()))
+      [void](Roda 'ipconfig.exe' @('/flushdns') 3); [void](Roda 'netsh.exe' @('winsock','reset') 5); $Est.Reiniciar=$true; Log 'DNS limpo e Winsock resetado. Precisa reiniciar.' }
+  5 { WU 'Software' $false }
+  6 { WU 'Driver' $true }
+  7 { if($WG){ $c=Roda $WG @('upgrade','--all','--source','winget','--silent','--accept-source-agreements','--accept-package-agreements') 25; Log "winget upgrade terminou (codigo $c)." } else { Log 'winget nao encontrado: instale o "Instalador de Aplicativo" pela Microsoft Store.' } }
+  8 { $k='HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl'; Set-ItemProperty $k -Name CrashDumpEnabled -Value 3 -Type DWord; Set-ItemProperty $k -Name MinidumpDir -Value '%SystemRoot%\Minidump' -Type ExpandString
+      Log "Despejo de memoria pequeno ligado (CrashDumpEnabled = $((Get-ItemProperty $k).CrashDumpEnabled))." }
+  9 { $c=Roda 'bcdedit.exe' @('/bootsequence','{memdiag}') 3
+      if($c -eq 0){ $Est.Reiniciar=$true; Log 'Teste de memoria agendado para o proximo reinicio.' } else { Start-Process mdsched.exe; Log 'Nao agendou direto: abri o mdsched. Clique em "Verificar se ha problemas na proxima vez que eu iniciar o computador".' } }
+  10 { if(Get-Command Start-MpScan -ErrorAction SilentlyContinue){ $t0=Get-Date
+       try { Log 'Atualizando o Defender...'; Update-MpSignature -ErrorAction Stop; Log 'Defender atualizado.' } catch { Log "Nao atualizou o Defender: $($_.Exception.Message)" }
+       try { Log 'Verificacao rapida rodando (5 a 20 min)...'; Start-MpScan -ScanType QuickScan -ErrorAction Stop
+         $th2=@(Get-MpThreatDetection | Where-Object {$_.InitialDetectionTime -ge $t0}); Log "Verificacao terminada. Ameacas achadas agora: $($th2.Count)"
+         foreach($x in $th2){ $L.Add("   $(@($x.Resources) -join ' ; ')  (acao: $($x.ActionSuccess))") } } catch { Log "Verificacao nao rodou: $($_.Exception.Message) (pode ter outro antivirus no lugar do Defender)" } }
+       else { Log 'Windows Defender nao disponivel neste PC.' } }
+  11 { if(-not $Ids.Count){ Log 'Nenhum ID valido para instalar.' }
+       foreach($id in $Ids){ $c=Roda $WG @('install','--id',$id,'-e','--source','winget','--silent','--accept-source-agreements','--accept-package-agreements') 10; Log "Instalacao de $id terminou (codigo $c)." } }
+ }
+ } catch { Log "Erro no reparo ${n}: $($_.Exception.Message)" }
+}
+
+$L.Add('')
+$L.Add("Espaco livre no $env:SystemDrive depois: $(Livre) GB  |  Tempo total: $([math]::Round(((Get-Date)-$Inicio).TotalMinutes)) min")
+if($Fila -contains 12){ $L.Add('Reinicio: o PC vai reiniciar em 60 segundos (cancelar: shutdown /a).') }
+elseif($Est.Reiniciar){ $L.Add('FALTA REINICIAR o PC para terminar os reparos.') }
+$L.Add('==========================================')
+Add-Content -Path $OutR -Value $L -Encoding UTF8
+Write-Host "Log salvo em: $OutR"
+Write-Host 'Enviando o log dos reparos para a planilha...'
+Enviar ($L -join "`r`n") "REPAROS  |  CLIENTE: $Cli  |  PC: $env:COMPUTERNAME  |  Data: $(Get-Date -Format 'dd/MM/yyyy HH:mm')" 'reparos-pc.txt'
+if($Fila -contains 12){ shutdown.exe /r /t 60 /c 'Resolve: reiniciando em 60 segundos para terminar os reparos. Para cancelar: shutdown /a'; Write-Host 'O PC vai reiniciar em 60 segundos. Para cancelar: shutdown /a' -ForegroundColor Yellow }
+elseif($Est.Reiniciar){ Write-Host 'FALTA REINICIAR o PC para terminar os reparos.' -ForegroundColor Yellow }
+notepad $OutR
 }
