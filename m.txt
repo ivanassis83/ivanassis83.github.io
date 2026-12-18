@@ -9,7 +9,7 @@ $Base=Join-Path $env:ProgramData 'ResolveMonitor'
 $Url='https://docs.google.com/forms/d/e/1FAIpQLSfxZ4XH71vmkVFtjLQmJQbJVJBSgDt4tBb7cEnmacG23ISDKA/formResponse'
 $Entry='entry.418265933'
 $LhmUrl='https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases/download/v0.9.6/LibreHardwareMonitor.zip'
-$LhmHash='086D9F1B5A99E643EDC2CFAACC16051685B551E4C5AC0B32A57C58C0E529C001'
+$LhmHash='086D9F1B5A99E643EDC2CFAAAC16051685B551E4C5AC0B32A57C58C0E529C001'
 $PawnUrl='https://github.com/namazso/PawnIO.Setup/releases/latest/download/PawnIO_setup.exe'
 $TG='Resolve Monitor - Gravador'; $TR='Resolve Monitor - Relatorio'
 $Adm=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
