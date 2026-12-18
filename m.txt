@@ -1,0 +1,375 @@
+& {
+# Resolve Fibra - MONITOR de temperatura e desligamentos (versao 1)
+# Instala o leitor de sensores (LibreHardwareMonitor 0.9.6 + driver PawnIO), grava as leituras a cada 5 s
+# e, quando o PC desliga sozinho, manda um relatorio para a planilha da Resolve na proxima vez que ligar.
+$ErrorActionPreference='Continue'
+$ProgressPreference='SilentlyContinue'
+$Versao='1'
+$Base=Join-Path $env:ProgramData 'ResolveMonitor'
+$Url='https://docs.google.com/forms/d/e/1FAIpQLSfxZ4XH71vmkVFtjLQmJQbJVJBSgDt4tBb7cEnmacG23ISDKA/formResponse'
+$Entry='entry.418265933'
+$LhmUrl='https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases/download/v0.9.6/LibreHardwareMonitor.zip'
+$LhmHash='086D9F1B5A99E643EDC2CFAACC16051685B551E4C5AC0B32A57C58C0E529C001'
+$PawnUrl='https://github.com/namazso/PawnIO.Setup/releases/latest/download/PawnIO_setup.exe'
+$TG='Resolve Monitor - Gravador'; $TR='Resolve Monitor - Relatorio'
+$Adm=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if(-not $Adm){ Write-Host 'Abra o PowerShell como ADMINISTRADOR e rode de novo.' -ForegroundColor Red; return }
+try { [Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
+function Passo($t){ Write-Host ''; Write-Host "== $t" -ForegroundColor Cyan }
+function PawnOk(){ Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO' }
+function AchaWinget(){ $c=Get-Command winget -ErrorAction SilentlyContinue; if($c){ return $c.Source }; @(Get-ChildItem "$env:ProgramFiles\WindowsApps\Microsoft.DesktopAppInstaller_*_x64__8wekyb3d8bbwe\winget.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1).FullName }
+
+Write-Host '================ MONITOR DE TEMPERATURA E DESLIGAMENTOS - Resolve Fibra ================' -ForegroundColor White
+$Ja=Test-Path (Join-Path $Base 'config.json')
+if($Ja){
+ Write-Host 'O monitor JA esta instalado neste PC.' -ForegroundColor Yellow
+ Write-Host '  1 = reinstalar/atualizar   2 = REMOVER tudo   3 = mandar o status agora para a planilha   Enter = sair'
+ $op=("$(Read-Host 'Escolha')").Trim()
+ if($op -eq '2'){ & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Base 'remover.ps1'); return }
+ if($op -eq '3'){ Write-Host 'Enviando...'; $r=& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Base 'relatorio.ps1') -Agora; Write-Host "$r" -ForegroundColor Green; return }
+ if($op -ne '1'){ return }
+}
+$Cli=("$(Read-Host 'Nome do cliente (ex.: academia)')").Trim(); if(-not $Cli){ $Cli=$env:COMPUTERNAME }
+$Cli=$Cli -replace '[^\w \.-]',''
+$PawnNosso=$false
+if($Ja){ try { $old=Get-Content (Join-Path $Base 'config.json') -Raw | ConvertFrom-Json; $PawnNosso=[bool]$old.PawnIONosso } catch {} }
+Write-Host 'Isto instala: driver PawnIO (leitura de sensores, assinado), LibreHardwareMonitor 0.9.6 (so a biblioteca, sem janela),'
+Write-Host '2 tarefas agendadas invisiveis e a pasta C:\ProgramData\ResolveMonitor. Leva 1 a 3 minutos.'
+
+Passo '1/5 Driver de sensores (PawnIO)'
+if(PawnOk){ Write-Host 'PawnIO ja estava instalado.' -ForegroundColor Green } else {
+ $wg=AchaWinget
+ if($wg){ Write-Host 'Instalando pelo winget...'; & $wg install --id namazso.PawnIO -e --source winget --silent --accept-source-agreements --accept-package-agreements | Out-Host }
+ if(-not (PawnOk)){
+  Write-Host 'Baixando o instalador oficial do PawnIO (GitHub)...'
+  $pi=Join-Path $env:TEMP 'PawnIO_setup.exe'
+  try { Invoke-WebRequest -Uri $PawnUrl -OutFile $pi -UseBasicParsing -TimeoutSec 180 -ErrorAction Stop
+   $sig=Get-AuthenticodeSignature $pi
+   if($sig.Status -eq 'Valid'){ Start-Process -FilePath $pi -ArgumentList '-install -silent' -Wait } else { Write-Host "Assinatura do instalador invalida ($($sig.Status)): nao instalei." -ForegroundColor Red }
+  } catch { Write-Host "Falha ao baixar o PawnIO: $($_.Exception.Message)" -ForegroundColor Red }
+  Remove-Item $pi -Force -ErrorAction SilentlyContinue
+ }
+ if(PawnOk){ $PawnNosso=$true; Write-Host 'PawnIO instalado.' -ForegroundColor Green } else { Write-Host 'PawnIO NAO instalou: o monitor vai gravar o que der (talvez sem temperatura do processador).' -ForegroundColor Yellow }
+}
+
+Passo '2/5 Leitor de sensores (LibreHardwareMonitor 0.9.6)'
+foreach($n in $TG,$TR){ Stop-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue }
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { "$($_.CommandLine)" -match 'ResolveMonitor' -and $_.ProcessId -ne $PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+New-Item -ItemType Directory -Force -Path $Base,(Join-Path $Base 'logs') | Out-Null
+$zip=Join-Path $Base 'lhm.zip'; $LhmDir=Join-Path $Base 'lhm'
+try {
+ Invoke-WebRequest -Uri $LhmUrl -OutFile $zip -UseBasicParsing -TimeoutSec 300 -ErrorAction Stop
+ if((Get-FileHash $zip -Algorithm SHA256).Hash -ne $LhmHash){ throw 'o arquivo baixado nao confere (hash diferente)' }
+ if(Test-Path $LhmDir){ Remove-Item $LhmDir -Recurse -Force -ErrorAction SilentlyContinue }
+ Expand-Archive -Path $zip -DestinationPath $LhmDir -Force
+ Get-ChildItem $LhmDir -Recurse | Unblock-File -ErrorAction SilentlyContinue
+ Remove-Item $zip -Force -ErrorAction SilentlyContinue
+ Write-Host 'Leitor instalado.' -ForegroundColor Green
+} catch { Write-Host "FALHOU o download do leitor: $($_.Exception.Message). Confira a internet e rode de novo." -ForegroundColor Red; return }
+
+Passo '3/5 Scripts do monitor'
+$Grav=@'
+# Resolve Monitor - gravador de temperatura e energia (roda como SYSTEM, invisivel)
+$ErrorActionPreference='Stop'
+$Base=Split-Path -Parent $MyInvocation.MyCommand.Path
+$Lhm=Join-Path $Base 'lhm'; $LogDir=Join-Path $Base 'logs'
+$Intervalo=5; $DiasGuardar=15; $MaxMB=400
+$Inv=[Globalization.CultureInfo]::InvariantCulture
+New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+function Erro($t){ try { $f=Join-Path $Base 'gravador-erros.txt'; if((Test-Path $f) -and (Get-Item $f).Length -gt 1MB){ Remove-Item $f -Force }; Add-Content -Path $f -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $t" } catch {} }
+$mtx=New-Object Threading.Mutex($false,'Global\ResolveMonitorGravador')
+$dono=$false; try { $dono=$mtx.WaitOne(0) } catch [Threading.AbandonedMutexException] { $dono=$true }
+if(-not $dono){ exit 0 }
+if(-not ('RMResolver' -as [type])){
+Add-Type -TypeDefinition @"
+using System; using System.IO; using System.Reflection;
+public static class RMResolver {
+  static string pasta;
+  public static void Register(string p){ pasta = p; AppDomain.CurrentDomain.AssemblyResolve += Resolve; }
+  static Assembly Resolve(object s, ResolveEventArgs e){
+    string n = new AssemblyName(e.Name).Name;
+    if (n.EndsWith(".resources")) return null;
+    string f = Path.Combine(pasta, n + ".dll");
+    if (File.Exists(f)) return Assembly.LoadFrom(f);
+    return null;
+  }
+}
+"@
+}
+try {
+ [RMResolver]::Register($Lhm)
+ [void][Reflection.Assembly]::LoadFrom((Join-Path $Lhm 'LibreHardwareMonitorLib.dll'))
+ $pc=New-Object LibreHardwareMonitor.Hardware.Computer
+ $pc.IsCpuEnabled=$true; $pc.IsGpuEnabled=$true; $pc.IsMotherboardEnabled=$true; $pc.IsStorageEnabled=$true
+ $pc.Open()
+} catch { Erro "Falha ao abrir o leitor: $($_.Exception.ToString())"; exit 1 }
+function Atualiza($h){ try { $h.Update() } catch {}; foreach($x in $h.SubHardware){ Atualiza $x } }
+function Junta($h,$l){ foreach($s in $h.Sensors){ $l.Add($s) }; foreach($x in $h.SubHardware){ Junta $x $l } }
+function Limpa($t){ ("$t" -replace '[;|\r\n]',' ').Trim() }
+function Unid($t){ switch("$t"){ 'Temperature'{'C'} 'Voltage'{'V'} 'Fan'{'RPM'} 'Power'{'W'} 'Load'{'%'} default{"$t"} } }
+function Rotulo($s){ "$($s.Hardware.HardwareType)|$(Limpa $s.Hardware.Name)|$(Limpa $s.Name)|$(Unid $s.SensorType)" }
+function AtualizaTudo(){ foreach($h in $pc.Hardware){ Atualiza $h } }
+function LimpaLogs(){
+ try {
+  Get-ChildItem $LogDir -Filter 'temp-*.csv' | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-$DiasGuardar) } | Remove-Item -Force
+  $fs2=@(Get-ChildItem $LogDir -Filter 'temp-*.csv' | Sort-Object Name)
+  $tot=($fs2 | Measure-Object Length -Sum).Sum; $i=0
+  while($tot -gt $MaxMB*1MB -and $i -lt $fs2.Count-1){ $tot-=$fs2[$i].Length; Remove-Item $fs2[$i].FullName -Force; $i++ }
+ } catch { Erro "limpeza: $($_.Exception.Message)" }
+}
+AtualizaTudo; Start-Sleep -Seconds 2; AtualizaTudo
+$Todos=[Collections.Generic.List[object]]::new(); foreach($h in $pc.Hardware){ Junta $h $Todos }
+$Sens=[Collections.Generic.List[object]]::new()
+foreach($s in $Todos){ $t="$($s.SensorType)"
+ if($t -eq 'Temperature' -or $t -eq 'Voltage' -or $t -eq 'Fan' -or $t -eq 'Power'){ $Sens.Add($s) }
+ elseif($t -eq 'Load' -and ("$($s.Name)" -eq 'CPU Total' -or "$($s.Name)" -eq 'GPU Core')){ $Sens.Add($s) } }
+$Rot=@($Sens | ForEach-Object { Rotulo $_ })
+$Cab='Hora;' + ($Rot -join ';')
+try { Set-Content -Path (Join-Path $Base 'sensores.txt') -Value (@("Iniciado em $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')", "PawnIO: $(Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO')") + $Rot) -Encoding UTF8 } catch {}
+$dia=''; $fs=$null; $falhas=0
+function Escreve($t){ $b=[Text.Encoding]::UTF8.GetBytes($t + "`r`n"); $script:fs.Write($b,0,$b.Length); $script:fs.Flush($true) }
+while($true){
+ try {
+  $agora=Get-Date; $d=$agora.ToString('yyyyMMdd')
+  if($d -ne $dia){
+   if($fs){ $fs.Dispose() }
+   $dia=$d; LimpaLogs
+   $arq=Join-Path $LogDir ('temp-' + $agora.ToString('yyyyMMdd-HHmmss') + '.csv')
+   $fs=New-Object IO.FileStream($arq,[IO.FileMode]::Append,[IO.FileAccess]::Write,[IO.FileShare]::ReadWrite,4096,[IO.FileOptions]::WriteThrough)
+   Escreve $Cab
+  }
+  AtualizaTudo
+  $v=foreach($s in $Sens){ $x=$s.Value; if($null -ne $x){ ([double]$x).ToString('0.##',$Inv) } else { '' } }
+  Escreve ($agora.ToString('yyyy-MM-dd HH:mm:ss') + ';' + (@($v) -join ';'))
+  $falhas=0
+ } catch { $falhas++; Erro "leitura: $($_.Exception.Message)"; if($falhas -gt 30){ exit 1 } }
+ Start-Sleep -Seconds $Intervalo
+}
+'@
+$Rel=@'
+# Resolve Monitor - relatorio (roda no boot e a cada hora; envia so quando houve desligamento inesperado)
+param([switch]$Agora)
+$ErrorActionPreference='Continue'
+$Base=Split-Path -Parent $MyInvocation.MyCommand.Path
+$LogDir=Join-Path $Base 'logs'
+$Inv=[Globalization.CultureInfo]::InvariantCulture
+function RLog($t){ try { $f=Join-Path $Base 'relatorio-log.txt'; if((Test-Path $f) -and (Get-Item $f).Length -gt 512KB){ Remove-Item $f -Force }; Add-Content -Path $f -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $t" } catch {} }
+function LeCfg(){ Get-Content (Join-Path $Base 'config.json') -Raw | ConvertFrom-Json }
+function LeEstado(){ $f=Join-Path $Base 'estado.json'; if(Test-Path $f){ try { return (Get-Content $f -Raw | ConvertFrom-Json) } catch {} }; [pscustomobject]@{UltimoTicks=[long]0} }
+function SalvaEstado($e){ $e | ConvertTo-Json | Set-Content -Path (Join-Path $Base 'estado.json') -Encoding ASCII }
+function Hora($t){ $t.ToString('dd/MM/yyyy HH:mm:ss') }
+function InicioArq($f){ if($f.Name -match 'temp-(\d{8}-\d{6})\.csv'){ [datetime]::ParseExact($matches[1],'yyyyMMdd-HHmmss',$Inv) } else { $f.CreationTime } }
+function LeArq($caminho){
+ $r=[pscustomobject]@{Cab=@(); Linhas=[Collections.Generic.List[object]]::new()}
+ try {
+  $fsr=New-Object IO.FileStream($caminho,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+  $sr=New-Object IO.StreamReader($fsr,[Text.Encoding]::UTF8); $txt=$sr.ReadToEnd(); $sr.Dispose()
+ } catch { return $r }
+ $ls=$txt -split "`r?`n"
+ if($ls.Count -lt 1){ return $r }
+ $r.Cab=$ls[0].Split(';')
+ for($i=1; $i -lt $ls.Count; $i++){
+  $p=$ls[$i].Split(';'); if($p.Count -lt 2){ continue }
+  $t=[datetime]::MinValue
+  if([datetime]::TryParseExact($p[0],'yyyy-MM-dd HH:mm:ss',$Inv,[Globalization.DateTimeStyles]::None,[ref]$t)){ $r.Linhas.Add([pscustomobject]@{T=$t; P=$p}) }
+ }
+ $r
+}
+function Col($cab,$tipo,$unid,$nome){ for($i=1; $i -lt $cab.Count; $i++){ $p=$cab[$i].Split('|'); if($p.Count -ge 4 -and $p[0] -match $tipo -and $p[3] -eq $unid -and $p[2] -match $nome){ return $i } }; -1 }
+function Num($lin,$i){ if($i -lt 1 -or $i -ge $lin.P.Count -or $lin.P[$i] -eq ''){ return $null }; $v=0.0; if([double]::TryParse($lin.P[$i],[Globalization.NumberStyles]::Float,$Inv,[ref]$v)){ $v } else { $null } }
+function Maximo($linhas,$i){ $m=$null; if($i -lt 1){ return $null }; foreach($l in $linhas){ $v=Num $l $i; if($null -ne $v -and ($null -eq $m -or $v -gt $m)){ $m=$v } }; $m }
+function Minimo($linhas,$i){ $m=$null; if($i -lt 1){ return $null }; foreach($l in $linhas){ $v=Num $l $i; if($null -ne $v -and ($null -eq $m -or $v -lt $m)){ $m=$v } }; $m }
+function F($v){ if($null -eq $v){ '-' } else { ([double]$v).ToString('0.#',$Inv) } }
+function Nome($c){ $p=$c.Split('|'); if($p.Count -ge 4){ "$($p[1]) / $($p[2]) [$($p[3])]" } else { $c } }
+function Colunas($cab){
+ $c=[ordered]@{}
+ $c.CPU=Col $cab '^Cpu$' 'C' 'Tctl|Tdie'; if($c.CPU -lt 0){ $c.CPU=Col $cab '^Cpu$' 'C' '.' }
+ $c.Carga=Col $cab '^Cpu$' '%' 'CPU Total'
+ $c.Watts=Col $cab '^Cpu$' 'W' 'Package'; if($c.Watts -lt 0){ $c.Watts=Col $cab '^Cpu$' 'W' '.' }
+ $c.GPU=Col $cab '^Gpu' 'C' '.'
+ $c.SSD=Col $cab '^Storage$' 'C' '.'
+ $c.Fan=Col $cab '.' 'RPM' '.'
+ $c
+}
+function Diagnostico($m2,$ult){
+ if($null -eq $m2){ return 'Sem leitura de temperatura do processador neste PC: nao da para separar calor de fonte por aqui.' }
+ if($m2 -ge 90){ return "CALOR: o processador chegou a $(F $m2) C nos 2 minutos antes de desligar (perto do limite, que e 95 a 100 C na maioria dos processadores). Limpar o cooler, trocar a pasta termica e ver se a ventoinha gira." }
+ if($m2 -ge 80){ return "QUENTE: maxima de $(F $m2) C nos 2 minutos antes de desligar. Calor pode ser a causa, mas nao e certeza: limpar cooler/pasta e, se continuar, olhar a fonte." }
+ "Temperatura NORMAL quando desligou (maxima de $(F $m2) C nos 2 minutos antes). Nao parece calor: aponta para FONTE / ENERGIA (fonte do PC, tomada, estabilizador ou nobreak, cabo de forca) ou placa-mae."
+}
+function Tabela($linhas,$c,$saida){
+ $saida.Add('Hora     | CPU C | Carga % | CPU W | GPU C | SSD C | Ventoinha RPM')
+ foreach($l in $linhas){ $saida.Add(('{0} | {1,5} | {2,7} | {3,5} | {4,5} | {5,5} | {6}' -f $l.T.ToString('HH:mm:ss'),(F (Num $l $c.CPU)),(F (Num $l $c.Carga)),(F (Num $l $c.Watts)),(F (Num $l $c.GPU)),(F (Num $l $c.SSD)),(F (Num $l $c.Fan)))) }
+}
+function UltimaLinhaTudo($cab,$lin,$saida){ for($i=1; $i -lt $cab.Count; $i++){ $saida.Add("$(Nome $cab[$i]) = $(F (Num $lin $i))") } }
+function DadosAntes($tEv){
+ if(-not (Test-Path $LogDir)){ return $null }
+ $arqs=@(Get-ChildItem $LogDir -Filter 'temp-*.csv' | Where-Object { (InicioArq $_) -lt $tEv } | Sort-Object Name -Descending)
+ foreach($a in $arqs){ $d=LeArq $a.FullName; $ls=@($d.Linhas | Where-Object { $_.T -lt $tEv }); if($ls.Count -gt 0){ return [pscustomobject]@{Cab=$d.Cab; Linhas=$ls; Arq=$a.Name} } }
+ $null
+}
+function EvDado($e,$nm){ try { $x=[xml]$e.ToXml(); "$(@($x.Event.EventData.Data | Where-Object { $_.GetAttribute('Name') -eq $nm })[0].InnerText)" } catch { '' } }
+function TextoQueda($tEv,$bug,$botao,$msg6008,$dados){
+ $s=[Collections.Generic.List[string]]::new()
+ $s.Add('MONITOR - DESLIGAMENTO INESPERADO (Kernel-Power 41)')
+ $s.Add("PC voltou (Kernel-Power 41) em: $(Hora $tEv)")
+ $b="BugcheckCode: $bug"; if("$bug" -eq '0' -or "$bug" -eq ''){ $b+=' (desligou de repente, sem tela azul)' } else { $b+=' (teve tela azul)' }; $s.Add($b)
+ if("$botao" -ne '' -and "$botao" -ne '0'){ $s.Add('Botao de ligar foi segurado: alguem desligou no botao.') }
+ if($msg6008){ $s.Add("Windows diz: $msg6008") }
+ if(-not $dados){ $s.Add(''); $s.Add('CONCLUSAO: sem leituras do gravador antes dessa queda (o gravador nao estava rodando).'); return $s }
+ $c=Colunas $dados.Cab; $ls=$dados.Linhas; $ult=$ls[$ls.Count-1]
+ $gap=[math]::Round(($tEv-$ult.T).TotalMinutes,1)
+ $j10=@($ls | Where-Object { $_.T -ge $ult.T.AddMinutes(-10) }); $j2=@($ls | Where-Object { $_.T -ge $ult.T.AddMinutes(-2) })
+ $m2=Maximo $j2 $c.CPU
+ $s.Add("Ultima leitura antes de desligar: $(Hora $ult.T) ($gap min antes da volta). Arquivo: $($dados.Arq)")
+ if($gap -gt 30){ $s.Add('(Volta bem depois da ultima leitura: o PC ficou desligado um tempo ou o gravador parou antes.)') }
+ $s.Add("CPU: ultima $(F (Num $ult $c.CPU)) C | maxima 2 min $(F $m2) C | maxima 10 min $(F (Maximo $j10 $c.CPU)) C | maxima desde $($ls[0].T.ToString('dd/MM HH:mm')) $(F (Maximo $ls $c.CPU)) C")
+ $s.Add("Carga CPU ultima: $(F (Num $ult $c.Carga)) % | CPU W: $(F (Num $ult $c.Watts)) | GPU: $(F (Num $ult $c.GPU)) C | SSD: $(F (Num $ult $c.SSD)) C | Ventoinha: $(F (Num $ult $c.Fan)) RPM")
+ $s.Add(''); $s.Add("CONCLUSAO: $(Diagnostico $m2 $ult)")
+ $s.Add(''); $s.Add('--- Ultimos 10 minutos (a cada 15 s; o ultimo minuto a cada 5 s) ---')
+ $sel=[Collections.Generic.List[object]]::new(); $ant=[datetime]::MinValue
+ foreach($l in $j10){ if($l.T -ge $ult.T.AddMinutes(-1) -or ($l.T-$ant).TotalSeconds -ge 15){ $sel.Add($l); $ant=$l.T } }
+ Tabela $sel $c $s
+ $s.Add(''); $s.Add('--- Tensoes e ventoinhas (minima / maxima nos 10 min antes) ---')
+ for($i=1; $i -lt $dados.Cab.Count; $i++){ $p=$dados.Cab[$i].Split('|'); if($p.Count -ge 4 -and ($p[3] -eq 'V' -or $p[3] -eq 'RPM') -and $p[0] -notmatch '^Cpu$|^Gpu'){ $s.Add("$(Nome $dados.Cab[$i]): $(F (Minimo $j10 $i)) / $(F (Maximo $j10 $i))") } }
+ $s.Add(''); $s.Add('--- Todas as leituras do ultimo registro ---')
+ UltimaLinhaTudo $dados.Cab $ult $s
+ $s
+}
+function TextoStatus($cfg){
+ $s=[Collections.Generic.List[string]]::new()
+ $s.Add('MONITOR - STATUS (instalado / conferencia)')
+ $s.Add("Instalado em: $(Hora ([datetime]::new([long]$cfg.InstaladoTicks)))  |  Versao do monitor: $($cfg.Versao)")
+ $pw=Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO'; $s.Add("Driver PawnIO instalado: $pw")
+ $t1=Get-ScheduledTask -TaskName 'Resolve Monitor - Gravador' -ErrorAction SilentlyContinue; $t2=Get-ScheduledTask -TaskName 'Resolve Monitor - Relatorio' -ErrorAction SilentlyContinue
+ $s.Add("Tarefa Gravador: $(if($t1){$t1.State}else{'NAO EXISTE'})  |  Tarefa Relatorio: $(if($t2){$t2.State}else{'NAO EXISTE'})")
+ $qs=@(Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='Microsoft-Windows-Kernel-Power';Id=41;StartTime=[datetime]::new([long]$cfg.InstaladoTicks)} -ErrorAction SilentlyContinue)
+ $s.Add("Desligamentos inesperados desde a instalacao: $($qs.Count)")
+ $arq=@(Get-ChildItem $LogDir -Filter 'temp-*.csv' -ErrorAction SilentlyContinue | Sort-Object Name -Descending)
+ if(-not $arq.Count){ $s.Add('Gravador: NENHUM arquivo de leitura ainda.') } else {
+  $d=LeArq $arq[0].FullName
+  if($d.Linhas.Count -eq 0){ $s.Add("Gravador: arquivo $($arq[0].Name) sem leituras ainda.") } else {
+   $c=Colunas $d.Cab; $u=$d.Linhas[$d.Linhas.Count-1]
+   $s.Add("Gravador: $($d.Cab.Count-1) sensores, ultima leitura $(Hora $u.T), arquivo $($arq[0].Name)")
+   if($c.CPU -lt 0){ $s.Add('ATENCAO: nenhuma temperatura de processador encontrada.') } else { $s.Add("CPU agora: $(F (Num $u $c.CPU)) C ($(Nome $d.Cab[$c.CPU])) | maxima desde $($d.Linhas[0].T.ToString('dd/MM HH:mm')): $(F (Maximo $d.Linhas $c.CPU)) C") }
+   $s.Add(''); $s.Add('--- Todas as leituras agora ---'); UltimaLinhaTudo $d.Cab $u $s
+  }
+ }
+ $er=Join-Path $Base 'gravador-erros.txt'; if(Test-Path $er){ $s.Add(''); $s.Add('--- Erros do gravador (ultimos) ---'); foreach($x in @(Get-Content $er -Tail 8)){ $s.Add($x) } }
+ $s
+}
+function Enviar($Txt,$Cab,$Url,$Entry){
+ $Partes=[Collections.Generic.List[string]]::new(); $p=0
+ while($p -lt $Txt.Length -and $Partes.Count -lt 8){ $n=[Math]::Min(20000,$Txt.Length-$p)
+  while($n -gt 500 -and ([Net.WebUtility]::UrlEncode($Txt.Substring($p,$n))).Length -gt 28000){ $n=[int]($n*0.8) }
+  $Partes.Add($Txt.Substring($p,$n)); $p+=$n }
+ try { [Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
+ $ProgressPreference='SilentlyContinue'; $ok=0; $Tot=$Partes.Count
+ for($k=0; $k -lt $Tot; $k++){
+  $Msg="$Cab  |  PARTE $($k+1) de $Tot`r`n`r`n" + $Partes[$k]
+  try {
+   $Corpo=[Text.Encoding]::UTF8.GetBytes("$Entry=" + [Net.WebUtility]::UrlEncode($Msg))
+   $Resp=Invoke-WebRequest -Uri $Url -Method Post -Body $Corpo -ContentType 'application/x-www-form-urlencoded; charset=utf-8' -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
+   if($Resp.StatusCode -eq 200){ $ok++ }
+  } catch { RLog "erro no envio: $($_.Exception.Message)" }
+ }
+ ($ok -eq $Tot -and $Tot -gt 0)
+}
+function Principal(){
+ $cfg=LeCfg
+ $Cab="MONITOR $($cfg.Cliente)  |  CLIENTE: $($cfg.Cliente)  |  PC: $env:COMPUTERNAME  |  Data: $(Get-Date -Format 'dd/MM/yyyy HH:mm')"
+ if($Agora){
+  $txt=(TextoStatus $cfg) -join "`r`n"
+  try { Set-Content -Path (Join-Path $Base 'ultimo-status.txt') -Value $txt -Encoding UTF8 } catch {}
+  if(Enviar $txt $Cab $cfg.Url $cfg.Entry){ RLog 'status enviado'; 'ENVIADO' } else { RLog 'status NAO enviado'; 'NAO ENVIADO' }
+  return
+ }
+ $est=LeEstado
+ if([long]$est.UltimoTicks -le 0){ $est.UltimoTicks=(Get-Date).Ticks; SalvaEstado $est; return }
+ $desde=[datetime]::new([long]$est.UltimoTicks)
+ $evs=@(Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='Microsoft-Windows-Kernel-Power';Id=41;StartTime=$desde} -ErrorAction SilentlyContinue | Where-Object { $_.TimeCreated.Ticks -gt [long]$est.UltimoTicks } | Sort-Object TimeCreated)
+ foreach($e in $evs){
+  $tEv=$e.TimeCreated
+  $m6=@(Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='EventLog';Id=6008;StartTime=$tEv.AddMinutes(-5);EndTime=$tEv.AddMinutes(10)} -ErrorAction SilentlyContinue | Select-Object -First 1)
+  $msg=''; if($m6.Count){ $msg=("$($m6[0].Message)" -replace '\s+',' ').Trim() }
+  $txt=(TextoQueda $tEv (EvDado $e 'BugcheckCode') (EvDado $e 'PowerButtonTimestamp') $msg (DadosAntes $tEv)) -join "`r`n"
+  try { $f=Join-Path $Base ('queda-' + $tEv.ToString('yyyyMMdd-HHmmss') + '.txt'); Set-Content -Path $f -Value $txt -Encoding UTF8 } catch {}
+  if(Enviar $txt $Cab $cfg.Url $cfg.Entry){ RLog "queda de $(Hora $tEv) enviada"; $est.UltimoTicks=$tEv.Ticks; SalvaEstado $est } else { RLog "queda de $(Hora $tEv) NAO enviada, tento de novo na proxima hora"; break }
+ }
+}
+if(-not $env:RM_TESTE){ Principal }
+'@
+$Rem=@'
+# Resolve Monitor - remove tudo o que o monitor instalou
+$Base=Split-Path -Parent $MyInvocation.MyCommand.Path
+if(-not $Base){ $Base=Join-Path $env:ProgramData 'ResolveMonitor' }
+$cfg=$null; try { $cfg=Get-Content (Join-Path $Base 'config.json') -Raw | ConvertFrom-Json } catch {}
+foreach($n in 'Resolve Monitor - Gravador','Resolve Monitor - Relatorio'){ try { Stop-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName $n -Confirm:$false -ErrorAction SilentlyContinue } catch {} }
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { "$($_.CommandLine)" -match 'ResolveMonitor' -and $_.ProcessId -ne $PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Start-Sleep -Seconds 2
+if($cfg -and $cfg.PawnIONosso){
+ Write-Host 'Removendo o driver PawnIO (foi instalado pelo monitor)...'
+ $u=$null; foreach($k in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO'){ try { $x=Get-ItemProperty $k -ErrorAction Stop; if($x.UninstallString){ $u=$x.UninstallString } } catch {} }
+ $wg=Get-Command winget -ErrorAction SilentlyContinue
+ if($wg){ & $wg.Source uninstall --id namazso.PawnIO -e --silent --accept-source-agreements | Out-Null }
+ if((Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO') -and $u){
+  if($u -match '^\s*"([^"]+)"\s*(.*)$'){ $exe=$matches[1]; $arg=$matches[2] } else { $exe=$u; $arg='' }
+  try { Start-Process -FilePath $exe -ArgumentList "$arg -silent".Trim() -Wait -ErrorAction Stop } catch {}
+ }
+}
+try { Remove-Item -Path $Base -Recurse -Force -ErrorAction Stop; Write-Host 'Monitor removido: tarefas apagadas e pasta apagada.' -ForegroundColor Green } catch { Write-Host "Tarefas apagadas, mas a pasta $Base nao saiu toda (reinicie e apague a pasta)." -ForegroundColor Yellow }
+'@
+Set-Content -Path (Join-Path $Base 'gravador.ps1') -Value $Grav -Encoding UTF8
+Set-Content -Path (Join-Path $Base 'relatorio.ps1') -Value $Rel -Encoding UTF8
+Set-Content -Path (Join-Path $Base 'remover.ps1') -Value $Rem -Encoding UTF8
+$agora=Get-Date
+[pscustomobject]@{Cliente=$Cli; Url=$Url; Entry=$Entry; Versao=$Versao; InstaladoTicks=$agora.Ticks; PawnIONosso=$PawnNosso} | ConvertTo-Json | Set-Content -Path (Join-Path $Base 'config.json') -Encoding ASCII
+if(-not (Test-Path (Join-Path $Base 'estado.json'))){ [pscustomobject]@{UltimoTicks=$agora.Ticks} | ConvertTo-Json | Set-Content -Path (Join-Path $Base 'estado.json') -Encoding ASCII }
+try { $acl=Get-Acl $Base; $acl.SetAccessRuleProtection($true,$false)
+ foreach($id in 'SYSTEM','Administrators'){ $sidA=if($id -eq 'SYSTEM'){ New-Object Security.Principal.SecurityIdentifier('S-1-5-18') } else { New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544') }
+  $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sidA,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))) }
+ $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier('S-1-5-32-545')),'ReadAndExecute','ContainerInherit,ObjectInherit','None','Allow')))
+ Set-Acl -Path $Base -AclObject $acl } catch { Write-Host "Aviso: nao ajustei as permissoes da pasta ($($_.Exception.Message))." -ForegroundColor Yellow }
+Write-Host 'Scripts gravados em C:\ProgramData\ResolveMonitor.' -ForegroundColor Green
+
+Passo '4/5 Tarefas agendadas (invisiveis, rodam como SYSTEM)'
+$ps="$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+$pr=New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+try {
+ $a1=New-ScheduledTaskAction -Execute $ps -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Base\gravador.ps1`""
+ $g1=New-ScheduledTaskTrigger -AtStartup
+ $g2=New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 15) -RepetitionDuration (New-TimeSpan -Days 3650)
+ $s1=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
+ Register-ScheduledTask -TaskName $TG -Action $a1 -Trigger @($g1,$g2) -Principal $pr -Settings $s1 -Description 'Resolve Fibra: grava temperatura e tensoes a cada 5 s em C:\ProgramData\ResolveMonitor\logs' -Force | Out-Null
+ $a2=New-ScheduledTaskAction -Execute $ps -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Base\relatorio.ps1`""
+ $h1=New-ScheduledTaskTrigger -AtStartup; $h1.Delay='PT2M'
+ $h2=New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Hours 1) -RepetitionDuration (New-TimeSpan -Days 3650)
+ $s2=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 20) -MultipleInstances IgnoreNew
+ Register-ScheduledTask -TaskName $TR -Action $a2 -Trigger @($h1,$h2) -Principal $pr -Settings $s2 -Description 'Resolve Fibra: depois de um desligamento inesperado, manda o relatorio para a planilha' -Force | Out-Null
+ Start-ScheduledTask -TaskName $TG
+ Write-Host 'Tarefas criadas e gravador ligado.' -ForegroundColor Green
+} catch { Write-Host "FALHOU ao criar as tarefas: $($_.Exception.Message)" -ForegroundColor Red; return }
+
+Passo '5/5 Conferindo (30 s)'
+Start-Sleep -Seconds 30
+$arq=@(Get-ChildItem (Join-Path $Base 'logs') -Filter 'temp-*.csv' -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1)
+if($arq.Count){
+ $ls=@(Get-Content $arq[0].FullName -ErrorAction SilentlyContinue)
+ if($ls.Count -ge 2){
+  $cab=$ls[0].Split(';'); $u=$ls[$ls.Count-1].Split(';'); $mostrou=$false
+  for($i=1; $i -lt $cab.Count; $i++){ $p=$cab[$i].Split('|'); if($p.Count -ge 4 -and $p[3] -eq 'C' -and $i -lt $u.Count){ Write-Host ("  {0} / {1}: {2} C" -f $p[1],$p[2],$u[$i]); $mostrou=$true } }
+  if(-not $mostrou){ Write-Host 'Gravando, mas sem nenhuma temperatura. Avise o Claude.' -ForegroundColor Yellow } else { Write-Host "Gravando: $($ls.Count-1) leitura(s) ate agora." -ForegroundColor Green }
+ } else { Write-Host 'O gravador ainda nao escreveu leituras. Avise o Claude (o status abaixo mostra o erro).' -ForegroundColor Yellow }
+} else { Write-Host 'O gravador ainda nao criou o arquivo. Avise o Claude (o status abaixo mostra o erro).' -ForegroundColor Yellow }
+Write-Host 'Mandando o status de instalacao para a planilha...'
+$r=& $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Base 'relatorio.ps1') -Agora
+if("$r" -match '^ENVIADO'){ Write-Host 'Status ENVIADO para a planilha. Pode avisar o Claude.' -ForegroundColor Green } else { Write-Host 'Status NAO enviado (sem internet?). O resumo esta em C:\ProgramData\ResolveMonitor\ultimo-status.txt' -ForegroundColor Yellow }
+
+Write-Host ''
+Write-Host '================ PRONTO ================' -ForegroundColor White
+Write-Host "Cliente: $Cli"
+Write-Host 'Instalado: driver PawnIO, LibreHardwareMonitor 0.9.6 (sem janela), pasta C:\ProgramData\ResolveMonitor,'
+Write-Host "tarefas agendadas '$TG' (grava a cada 5 s, guarda 15 dias) e '$TR' (no boot e a cada hora)."
+Write-Host 'Se o PC desligar sozinho, quando ligar de novo o relatorio vai para a planilha em ate 2 minutos (com internet).'
+Write-Host 'PARA REMOVER TUDO: rode a mesma linha de novo (irm https://ivanassis83.github.io/m.txt | iex) e escolha 2.' -ForegroundColor Yellow
+}
